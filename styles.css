@@ -1053,3 +1053,57 @@ main{
 #txForm menu .menu-spacer{flex:1}
 #btnDeleteTx.danger{border-color:rgba(239,68,68,.45);color:#fca5a5}
 #btnDeleteTx.danger:hover{background:rgba(239,68,68,.10)}
+
+/* =============================
+   Avisos (toasts) — app/notify.js
+   ============================= */
+.toast-stack {
+  position: fixed;
+  inset: auto 0 calc(16px + env(safe-area-inset-bottom)) 0;
+  margin: 0 auto;
+  width: min(440px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  z-index: 10000;
+  pointer-events: none;
+}
+.toast-stack:not([popover]):empty { display: none; }
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 12px 12px 14px;
+  border-radius: 12px;
+  background: #1e293b;
+  color: var(--text, #e5e7eb);
+  border: 1px solid rgba(148, 163, 184, .25);
+  border-left-width: 4px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .35);
+  font-size: 14px;
+  line-height: 1.35;
+  animation: toast-in .2s ease-out;
+}
+.toast--info    { border-left-color: #60a5fa; }
+.toast--success { border-left-color: #34d399; }
+.toast--warning { border-left-color: #fbbf24; }
+.toast--error   { border-left-color: #f87171; }
+.toast__text { flex: 1; }
+.toast__count { color: var(--muted, #9ca3af); font-size: 12px; align-self: center; }
+.toast__count:empty { display: none; }
+.toast__close {
+  background: none;
+  border: 0;
+  color: var(--muted, #9ca3af);
+  font-size: 18px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.toast--leaving { opacity: 0; transform: translateY(6px); transition: opacity .2s, transform .2s; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }

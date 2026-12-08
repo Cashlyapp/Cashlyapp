@@ -1,5 +1,5 @@
 
-const CACHE_NAME = 'finanzas-cache-v5';
+const CACHE_NAME = 'finanzas-cache-v6';
 
 const ASSETS = [
   './',
@@ -8,8 +8,23 @@ const ASSETS = [
   './main.js',
   './firebase.js',
   './transactions-service.js',
+  './accounts-service.js',
   './core-utils.js',
   './categories.js',
+  './app/state.js',
+  './app/dom.js',
+  './app/notify.js',
+  './app/balances.js',
+  './app/selectors.js',
+  './app/data-window.js',
+  './features/auth-ui.js',
+  './features/backup.js',
+  './features/maintenance.js',
+  './features/merchants.js',
+  './features/ocr-parser.js',
+  './features/shortcut-token.js',
+  './features/shortcuts.js',
+  './features/statistics.js',
   './manifest.webmanifest',
   './apple-touch-icon.png',
   './assets/icon-192.png',

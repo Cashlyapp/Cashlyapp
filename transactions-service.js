@@ -216,11 +216,101 @@ export function isTransactionsReady() {
   return !!(_db && _user && _col && _fs);
 }
 
+// =============================
+// Carga de movimientos por ventana de fechas
+// =============================
+// En lugar de descargar todo el histórico en cada arranque, se escucha solo
+// desde una fecha (fromDate) en adelante. La ventana se amplía bajo demanda
+// (al ir a meses anteriores) y fetchAllTransactions() descarga todo para
+// exportaciones y mantenimiento.
+
+let _callback = null;
+let _onError = null;
+let _fromDate = null;        // null = sin límite (todo el histórico)
+let _unsubLegacy = null;
+let _stringTxs = [];         // fechas guardadas como "YYYY-MM-DD"
+let _legacyTxs = [];         // fechas antiguas guardadas como Timestamp
+
+function createdAtMillis(tx) {
+  const c = tx.createdAt;
+  if (c && typeof c.toMillis === 'function') return c.toMillis();
+  return 0;
+}
+
+function sortTxs(list) {
+  return list.sort((a, b) =>
+    (b.date || '').localeCompare(a.date || '') ||
+    createdAtMillis(b) - createdAtMillis(a)
+  );
+}
+
+function emit() {
+  if (!_callback) return;
+  const legacy = _fromDate ? _legacyTxs.filter(t => t.date >= _fromDate) : _legacyTxs;
+  const ids = new Set(_stringTxs.map(t => t.id));
+  const merged = _stringTxs.concat(legacy.filter(t => !ids.has(t.id)));
+  _callback(sortTxs(merged));
+}
+
+function handleListenerError(err) {
+  console.error('Firestore transactions error:', err);
+  if (_onError) _onError(err);
+}
+
+function stopListeners() {
+  if (_unsubscribe) { _unsubscribe(); _unsubscribe = null; }
+  if (_unsubLegacy) { _unsubLegacy(); _unsubLegacy = null; }
+}
+
+/**
+ * (Re)arranca los listeners desde fromDate. Resuelve cuando llegan los
+ * primeros datos de ambos listeners.
+ */
+function startListeners(fromDate) {
+  const { onSnapshot, query, orderBy, where, Timestamp } = _fs;
+  stopListeners();
+  _fromDate = fromDate || null;
+
+  const q = _fromDate
+    ? query(_col, where('date', '>=', _fromDate), orderBy('date', 'desc'), orderBy('createdAt', 'desc'))
+    : query(_col, orderBy('date', 'desc'), orderBy('createdAt', 'desc'));
+
+  // Salvaguarda: movimientos muy antiguos con la fecha como Timestamp no
+  // entran en el filtro de texto; se escuchan aparte (normalmente, ninguno).
+  const qLegacy = query(_col, where('date', '>=', Timestamp.fromMillis(0)));
+
+  return new Promise((resolve) => {
+    let mainReady = false;
+    let legacyReady = false;
+    const maybeResolve = () => { if (mainReady && legacyReady) resolve(); };
+
+    _unsubscribe = onSnapshot(q, (snap) => {
+      _stringTxs = snap.docs.map(mapDocToTx);
+      if (!mainReady) { mainReady = true; maybeResolve(); }
+      emit();
+    }, (err) => {
+      handleListenerError(err);
+      mainReady = true; maybeResolve();
+    });
+
+    _unsubLegacy = onSnapshot(qLegacy, (snap) => {
+      _legacyTxs = snap.docs.map(mapDocToTx);
+      if (!legacyReady) { legacyReady = true; maybeResolve(); }
+      emit();
+    }, (err) => {
+      handleListenerError(err);
+      legacyReady = true; maybeResolve();
+    });
+  });
+}
+
 /**
  * Inicializa el listener de transacciones del usuario actual.
  * Llama a callbackOnData(lista) cada vez que hay cambios.
+ * @param {(list: InternalTx[]) => void} callbackOnData
+ * @param {{fromDate?: (string|null), onError?: (err: any) => void}} [options]
  */
-export async function initTransactionsListener(callbackOnData) {
+export async function initTransactionsListener(callbackOnData, { fromDate = null, onError = null } = {}) {
   if (!window.__firebase) {
     throw new Error('Firebase no inicializado todavía');
   }
@@ -237,33 +327,47 @@ export async function initTransactionsListener(callbackOnData) {
     _fs = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js');
   }
 
-  const { collection, onSnapshot, query, orderBy } = _fs;
+  _col = _fs.collection(_db, 'users', _user.uid, 'transactions');
+  _callback = callbackOnData;
+  _onError = onError;
 
-  _col = collection(_db, 'users', _user.uid, 'transactions');
+  await startListeners(fromDate);
+}
 
-  // por si se vuelve a inicializar
-  if (_unsubscribe) {
-    _unsubscribe();
-    _unsubscribe = null;
-  }
+/** Deja de escuchar cambios (al cerrar sesión). */
+export function stopTransactionsListener() {
+  stopListeners();
+  _callback = null;
+  _stringTxs = [];
+  _legacyTxs = [];
+}
 
-  const q = query(
-    _col,
-    orderBy('date', 'desc'),
-    orderBy('createdAt', 'desc')
-  );
+/** Fecha desde la que hay movimientos cargados (null = todo el histórico). */
+export function getLoadedFromDate() {
+  return _fromDate;
+}
 
-  _unsubscribe = onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs.map(mapDocToTx);
-      callbackOnData(list);
-    },
-    (err) => {
-      console.error(err);
-      alert('Firestore error: ' + (err?.message || err));
-    }
-  );
+/**
+ * Garantiza que están cargados los movimientos desde `fromDate`
+ * (null = todo). Si ya lo están, no hace nada.
+ * @returns {Promise<boolean>} true si ha tenido que ampliar la carga
+ */
+export async function ensureTransactionsLoadedFrom(fromDate) {
+  ensureReady();
+  const alreadyLoaded = _fromDate === null || (fromDate && fromDate >= _fromDate);
+  if (alreadyLoaded) return false;
+  await startListeners(fromDate || null);
+  return true;
+}
+
+/**
+ * Descarga TODOS los movimientos una vez (para exportar, CSV, limpieza...).
+ * @returns {Promise<InternalTx[]>}
+ */
+export async function fetchAllTransactions() {
+  ensureReady();
+  const snap = await _fs.getDocs(_col);
+  return sortTxs(snap.docs.map(mapDocToTx));
 }
 
 /**
@@ -440,7 +544,7 @@ export async function saveTransaction(formData, editingId, options = {}) {
  * - Si se pide applyToFuture: copia los cambios a las cuotas posteriores.
  */
 async function syncSeriesAfterEdit(txId, previousTx, finalTx, { applyToFuture = false } = {}) {
-  const { doc, updateDoc, serverTimestamp } = _fs;
+  const { doc, serverTimestamp } = _fs;
   const today = toLocalISODate(new Date());
   const isOrigin = !previousTx.seriesId || previousTx.seriesId === txId;
   const result = { truncatedAt: null };

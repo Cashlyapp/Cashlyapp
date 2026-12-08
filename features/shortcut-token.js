@@ -1,3 +1,4 @@
+import { notifyError } from '../app/notify.js';
 // Token personal para los atajos de iPhone (Apple Pay / Siri).
 // El token solo se muestra al generarlo. En Firestore se guarda únicamente
 // su hash SHA-256, en shortcutTokens/{hash} → { uid }, que es lo que el
@@ -128,7 +129,7 @@ export function initShortcutToken() {
       status.textContent = 'Token generado. Cópialo ahora y pégalo en tus atajos: no se volverá a mostrar.';
     } catch (err) {
       console.error(err);
-      alert('Error generando el token: ' + (err?.message || err));
+      notifyError('Error generando el token', err);
     } finally {
       btnGenerate.disabled = false;
     }
@@ -141,7 +142,7 @@ export function initShortcutToken() {
       await refreshStatus();
     } catch (err) {
       console.error(err);
-      alert('Error desactivando el token: ' + (err?.message || err));
+      notifyError('Error desactivando el token', err);
     }
   });
 

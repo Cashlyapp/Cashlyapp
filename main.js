@@ -1,5 +1,4 @@
 import {
-  fmtEUR,
   monthNames,
   todayISO,
   toMonthKey,
@@ -11,7 +10,6 @@ import {
 import {
   CATEGORIES,
   CATEGORY_BY_ID,
-  CHART_COLORS,
   COLOR_HISTORY_INCOME,
   COLOR_HISTORY_EXPENSE,
   COLOR_HISTORY_BALANCE
@@ -22,20 +20,38 @@ import {
   saveTransaction,
   deleteTransaction,
   isTransactionsReady,
-  isPartOfSeries
+  isPartOfSeries,
+  fetchAllTransactions,
+  stopTransactionsListener
 } from './transactions-service.js';
+import { computeRequiredFromDate, syncTransactionsWindow } from './app/data-window.js';
 
 import {
   initAccountsListener,
   ensureDefaultAccounts,
   updateAccountOpeningBalance,
-  DEFAULT_ACCOUNT_IDS
+  DEFAULT_ACCOUNT_IDS,
+  stopAccountsListener
 } from './accounts-service.js';
 
 import { state, APP_VERSION } from './app/state.js';
 import { el } from './app/dom.js';
 import { initBackup } from './features/backup.js';
 import { initShortcutToken } from './features/shortcut-token.js';
+import { notify, notifyError } from './app/notify.js';
+import {
+  getActiveAccounts,
+  calculateAccountBalance,
+  buildWealthHistorySeries
+} from './app/balances.js';
+import './features/maintenance.js';
+import { initAuthUI } from './features/auth-ui.js';
+import { renderStatistics } from './features/statistics.js';
+import { getVisibleMonthTxs, buildHistorySeries } from './app/selectors.js';
+import {
+  ensureTesseractLoaded,
+  parseTextToCandidates
+} from './features/ocr-parser.js';
 import { getShortcutExpenseFromUrl } from './features/shortcuts.js';
 import {
   suggestExpenseCategory,
@@ -124,6 +140,7 @@ function changeMonth(delta) {
   state.month = toMonthKey(d);
   updateMonthLabel();
   refreshList();
+  syncTransactionsWindow();
 }
 
 function initCategoryOptions(forType) {
@@ -173,18 +190,6 @@ document.addEventListener('click', (e) => {
 // 4. Renderizado principal
 // =============================
 
-// Devuelve las transacciones del mes visible
-function getVisibleMonthTxs() {
-  const [y, m] = state.month.split('-').map(Number);
-  const first = new Date(y, m - 1, 1);
-  const last  = new Date(y, m, 0);
-
-  return state.txs.filter((/** @type {InternalTx} */ t) => {
-    if (!t.date) return false;
-    const d = new Date(t.date + 'T00:00:00');
-    return d >= first && d <= last;
-  });
-}
 
 
 
@@ -353,18 +358,7 @@ function toggleEmptyState(hasTx) {
     el.emptyState.classList.toggle('hidden', hasTx);
   }
 
-  // Zona de DONUTS
   const showCharts = hasTx;
-
-  if (el.donutCarousel) {
-    el.donutCarousel.classList.toggle('hidden', !showCharts);
-  }
-
-  if (Array.isArray(el.donutDots)) {
-    el.donutDots.forEach(dot => {
-      dot.classList.toggle('hidden', !showCharts);
-    });
-  }
 
   if (el.chartEmpty) {
     el.chartEmpty.classList.toggle('hidden', showCharts);
@@ -372,215 +366,10 @@ function toggleEmptyState(hasTx) {
 }
 
 
-// Gráficos donut con Chart.js
-function renderExpensesDonut(byCategory) {
-  if (!el.donutExpenses) return;
-
-  const canvas = el.donutExpenses;
-  const ctx = canvas.getContext('2d');
-
-  // Forzar tamaño estable ANTES de crear Chart.js
-  canvas.style.width = '100%';
-  canvas.style.height = '100%';
-  canvas.width = canvas.offsetWidth;
-  canvas.height = canvas.offsetWidth;
-
-  // Destruir el gráfico anterior
-  if (state.chartExpenses) {
-    state.chartExpenses.destroy();
-    state.chartExpenses = null;
-  }
-
-  const entries = Object.entries(byCategory).filter(([_, v]) => v > 0);
-
-  if (!entries.length) {
-    return;
-  }
-
-  const labels = entries.map(([id]) => CATEGORY_BY_ID[id]?.name || 'Otros gastos');
-  const values = entries.map(([_, cents]) => Math.round(cents / 100));
-  const colors = labels.map((_, i) => CHART_COLORS[i % CHART_COLORS.length]);
-
-  state.chartExpenses = new Chart(ctx, {
-    type: 'doughnut',
-    data: {
-      labels,
-      datasets: [{
-        data: values,
-        backgroundColor: colors,
-        borderColor: '#050918',
-        borderWidth: 2
-      }]
-    },
-    options: {
-      responsive: false, // 👈 importante
-      plugins: {
-        legend: {
-          position: 'bottom',
-          labels: { color: '#ffffff' }
-        }
-      },
-      cutout: '50%'
-    }
-  });
-}
-
-function renderIncomeDonut(byCategory, totalIncomeCents, totalExpenseCents) {
-  if (!el.donutIncome) return;
-
-  const canvas = el.donutIncome;
-  const ctx = canvas.getContext('2d');
-
-  // Forzar tamaño ANTES de crear el Chart
-  canvas.style.width = '100%';
-  canvas.style.height = '100%';
-  canvas.width = canvas.offsetWidth;
-  canvas.height = canvas.offsetWidth;
-
-  if (state.chartIncome) {
-    state.chartIncome.destroy();
-    state.chartIncome = null;
-  }
-
-  const entries = Object.entries(byCategory).filter(([_, v]) => v > 0);
-
-  const labels = [];
-  const values = [];
-
-  // Caso A: hay ingresos → usar ingresos como 100%
-  if (totalIncomeCents > 0) {
-    for (const [catId, cents] of entries) {
-      if (!cents) continue;
-      const name = CATEGORY_BY_ID[catId]?.name || 'Otros gastos';
-      labels.push(name);
-      values.push(Math.round(cents / 100));
-    }
-
-    labels.push('Restante');
-    values.push(Math.round((totalIncomeCents - totalExpenseCents) / 100));
-  }
-  // Caso B: no hay ingresos pero sí gastos → mostrar solo gastos
-  else if (entries.length) {
-    for (const [catId, cents] of entries) {
-      if (!cents) continue;
-      const name = CATEGORY_BY_ID[catId]?.name || 'Otros gastos';
-      labels.push(name);
-      values.push(Math.round(cents / 100));
-    }
-  }
-
-  if (!values.length) {
-    return;
-  }
-
-  const colors = labels.map((_, i) => CHART_COLORS[i % CHART_COLORS.length]);
-
-  state.chartIncome = new Chart(ctx, {
-    type: 'doughnut',
-    data: {
-      labels,
-      datasets: [{
-        data: values,
-        backgroundColor: colors,
-        borderColor: '#050918',
-        borderWidth: 2
-      }]
-    },
-    options: {
-      responsive: false,
-      plugins: {
-        legend: {
-          position: 'bottom',
-          labels: { color: '#ffffff' }
-        }
-      },
-      cutout: '50%'
-    }
-  });
-}
-
-
-function renderDonutCharts(byCategory, totalIncomeCents, totalExpenseCents) {
-  renderExpensesDonut(byCategory);
-  renderIncomeDonut(byCategory, totalIncomeCents, totalExpenseCents);
-}
-
-
-function setActiveChart(index) {
-  state.activeChartIndex = index;
-
-  // Mostrar/ocultar cada canvas
-  if (el.donutExpenses) {
-    el.donutExpenses.classList.toggle('chart-visible', index === 0);
-  }
-  if (el.donutIncome) {
-    el.donutIncome.classList.toggle('chart-visible', index === 1);
-  }
-
-  // Actualizar los dots
-  if (Array.isArray(el.donutDots)) {
-    el.donutDots.forEach((dot, idx) => {
-      dot.classList.toggle('dot--active', idx === index);
-    });
-  }
-}
-
 // =============================
-// 4.x Histórico de meses
+// 4.1 Histórico de meses (diálogo)
 // =============================
 
-// Construye las series para el histórico (últimos N meses con datos,
-// pero nunca por encima del mes actual)
-function buildHistorySeries(limitMonths = 8) {
-  /** @type {Map<string, {income: number, expense: number}>} */
-  const buckets = new Map();
-
-  for (const tx of state.txs) {
-    if (!tx.date || tx.type === 'transfer') continue;
-    const d = new Date(tx.date + 'T00:00:00');
-    if (Number.isNaN(d.getTime())) continue;
-
-    const key = toMonthKey(d); // "YYYY-MM"
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { income: 0, expense: 0 };
-      buckets.set(key, bucket);
-    }
-
-    if (tx.type === 'income') bucket.income += tx.amountCents || 0;
-    else if (tx.type === 'expense') bucket.expense += tx.amountCents || 0;
-  }
-
-  // Mes actual como límite superior
-  const currentMonthKey = toMonthKey(new Date());
-
-  // Nos quedamos solo con meses <= hoy y ordenados
-  const keys = Array
-    .from(buckets.keys())
-    .filter(k => k <= currentMonthKey)   // 👈 evita meses futuros (2026, etc.)
-    .sort();
-
-  const lastKeys = keys.slice(-limitMonths); // últimos N meses válidos
-
-  const labels = [];
-  const income = [];
-  const expense = [];
-  const balance = [];
-
-  for (const key of lastKeys) {
-    const [y, m] = key.split('-').map(Number);
-    const b = buckets.get(key) || { income: 0, expense: 0 };
-    const inc = b.income;
-    const exp = b.expense;
-
-    labels.push(`${monthNames[m - 1].slice(0, 3)} ${String(y).slice(2)}`); // "Nov 25"
-    income.push(inc / 100);
-    expense.push(exp / 100);
-    balance.push((inc - exp) / 100);
-  }
-
-  return { labels, income, expense, balance };
-}
 
 function renderHistoryChart() {
   if (!el.historyCanvas) return;
@@ -717,98 +506,15 @@ state.month = toMonthKey(new Date());
 updateMonthLabel();
 refreshList();
 
-// estado inicial del carrusel de donuts
-setActiveChart(0);
-
 // Navegación de meses
 el.btnPrevMonth?.addEventListener('click', () => changeMonth(-1));
 el.btnNextMonth?.addEventListener('click', () => changeMonth(1));
-
-// Carrusel: dots
-if (Array.isArray(el.donutDots)) {
-  el.donutDots.forEach((dot, idx) => {
-    dot.addEventListener('click', () => setActiveChart(idx));
-  });
-}
-
-// Carrusel: swipe en móviles
-let touchStartX = null;
-if (el.donutCarousel) {
-  el.donutCarousel.addEventListener('touchstart', (ev) => {
-    if (!ev.touches || !ev.touches.length) return;
-    touchStartX = ev.touches[0].clientX;
-  });
-
-  el.donutCarousel.addEventListener('touchend', (ev) => {
-    if (touchStartX == null || !ev.changedTouches || !ev.changedTouches.length) return;
-    const dx = ev.changedTouches[0].clientX - touchStartX;
-    if (Math.abs(dx) > 40) {
-      const direction = dx < 0 ? 1 : -1;
-      const next = Math.min(1, Math.max(0, state.activeChartIndex + direction));
-      setActiveChart(next);
-    }
-    touchStartX = null;
-  });
-}
-
-// (opcional) Swipe con ratón en desktop
-let mouseDownX = null;
-if (el.donutCarousel) {
-  el.donutCarousel.addEventListener('mousedown', (ev) => {
-    mouseDownX = ev.clientX;
-  });
-
-  el.donutCarousel.addEventListener('mouseup', (ev) => {
-    if (mouseDownX == null) return;
-    const dx = ev.clientX - mouseDownX;
-    if (Math.abs(dx) > 40) {
-      const direction = dx < 0 ? 1 : -1;
-      const next = Math.min(1, Math.max(0, state.activeChartIndex + direction));
-      setActiveChart(next);
-    }
-    mouseDownX = null;
-  });
-
-  el.donutCarousel.addEventListener('mouseleave', () => {
-    mouseDownX = null;
-  });
-}
 
 
 // =============================
 // 5.5 Cuentas y saldos
 // =============================
 
-function calculateAccountBalance(account) {
-  let balance = Number(account.initialBalanceCents) || 0;
-  const cutoff = account.initialBalanceDate || '';
-  const today = todayISO();
-
-  for (const tx of state.txs) {
-    // initialBalanceCents representa el saldo REAL al cierre de cutoff.
-    // Por tanto solo aplicamos movimientos de días posteriores.
-    if (cutoff && tx.date <= cutoff) continue;
-    // Las cuotas futuras de los recurrentes (generadas por adelantado) aún no
-    // han ocurrido: no deben restar del saldo actual.
-    if (tx.date > today) continue;
-
-    const amount = Number(tx.amountCents) || 0;
-    if (tx.type === 'transfer') {
-      if (tx.fromAccountId === account.id) balance -= amount;
-      if (tx.toAccountId === account.id) balance += amount;
-      continue;
-    }
-    if (tx.type === 'adjustment') {
-      if (tx.accountId === account.id) balance += amount;
-      continue;
-    }
-
-    if (tx.accountId !== account.id) continue;
-    if (tx.type === 'income') balance += amount;
-    else if (tx.type === 'expense') balance -= amount;
-  }
-  return balance;
-}
 
 function renderWealthCard() {
   if (!el.wealthCard || !el.wealthTotal || !el.wealthBreakdown) return;
@@ -838,61 +544,11 @@ function renderWealthCard() {
 }
 
 
-function calculateAccountBalanceAt(account, targetDate) {
-  let balance = Number(account.initialBalanceCents) || 0;
-  const cutoff = account.initialBalanceDate || '';
-  if (!cutoff || !targetDate || targetDate < cutoff) return null;
 
-  for (const tx of state.txs) {
-    if (!tx.date || tx.date <= cutoff || tx.date > targetDate) continue;
-    const amount = Number(tx.amountCents) || 0;
-    if (tx.type === 'transfer') {
-      if (tx.fromAccountId === account.id) balance -= amount;
-      if (tx.toAccountId === account.id) balance += amount;
-    } else if (tx.type === 'adjustment') {
-      if (tx.accountId === account.id) balance += amount;
-    } else if (tx.accountId === account.id) {
-      if (tx.type === 'income') balance += amount;
-      else if (tx.type === 'expense') balance -= amount;
-    }
-  }
-  return balance;
-}
-
-function buildWealthHistorySeries() {
-  const accounts = getActiveAccounts().filter(a => a.initialBalanceDate);
-  if (!accounts.length) return { labels: [], values: [] };
-  // Solo mostramos patrimonio total desde la fecha en la que TODAS las cuentas activas
-  // tienen un saldo de partida fiable.
-  const start = accounts.map(a => a.initialBalanceDate).sort().at(-1);
-  const end = todayISO();
-  if (!start || start > end) return { labels: [], values: [] };
-
-  const labels = [];
-  const values = [];
-  const d = new Date(start + 'T12:00:00');
-  const last = new Date(end + 'T12:00:00');
-  while (d <= last) {
-    const iso = d.toISOString().slice(0, 10);
-    let total = 0;
-    let valid = true;
-    for (const account of accounts) {
-      const value = calculateAccountBalanceAt(account, iso);
-      if (value == null) { valid = false; break; }
-      total += value;
-    }
-    if (valid) {
-      labels.push(iso);
-      values.push(total);
-    }
-    d.setDate(d.getDate() + 1);
-  }
-  return { labels, values };
-}
 
 function formatShortDate(iso) {
   if (!iso) return '';
-  const [y,m,d] = iso.split('-');
+  const [, m, d] = iso.split('-');
   return `${d}/${m}`;
 }
 
@@ -1071,11 +727,6 @@ function refreshAdjustmentDifference() {
   el.adjustDifference.textContent = `${diff > 0 ? '+' : ''}${centsToEUR(diff)}`;
 }
 
-function openWealthDialog() {
-  if (el.toolbarMenu) el.toolbarMenu.classList.remove('open');
-  renderWealthDialog();
-  el.dlgWealth?.showModal();
-}
 
 function renderAccountsBalanceDialog() {
   if (!el.accountsBalanceList) return;
@@ -1107,15 +758,15 @@ function renderAccountsBalanceDialog() {
       const amountInput = card.querySelector('.account-opening');
       const dateInput = card.querySelector('.account-date');
       const cents = parseAmountToCents(amountInput.value);
-      if (!Number.isFinite(cents)) { alert('Introduce un saldo válido.'); return; }
-      if (!dateInput.value) { alert('Selecciona una fecha de cierre.'); return; }
+      if (!Number.isFinite(cents)) { notify('Introduce un saldo válido.', { type: 'warning' }); return; }
+      if (!dateInput.value) { notify('Selecciona una fecha de cierre.', { type: 'warning' }); return; }
 
       showSplash();
       try {
         await updateAccountOpeningBalance(account.id, cents, dateInput.value);
       } catch (err) {
         console.error(err);
-        alert('Error guardando el saldo: ' + (err?.message || err));
+        notifyError('Error guardando el saldo', err);
       } finally {
         hideSplash();
       }
@@ -1129,9 +780,6 @@ function renderAccountsBalanceDialog() {
 // 6. Diálogo de alta / edición
 // =============================
 
-function getActiveAccounts() {
-  return state.accounts.filter(account => !account.archived);
-}
 
 function renderAccountOptions({ selectedId = null, allowUnassigned = false } = {}) {
   if (!el.selectAccount) return;
@@ -1341,7 +989,7 @@ el.btnConfirmDelete?.addEventListener('click', async () => {
   if (!id) return;
 
   if (!isTransactionsReady()) {
-    alert('Firebase aún no está listo');
+    notify('Cashly aún se está conectando. Espera un momento y vuelve a intentarlo.', { type: 'warning' });
     return;
   }
 
@@ -1354,7 +1002,7 @@ el.btnConfirmDelete?.addEventListener('click', async () => {
     await deleteTransaction(id, { withFuture });
   } catch (e) {
     console.error(e);
-    alert('Error eliminando: ' + (e?.message || e));
+    notifyError('Error eliminando', e);
   }
 });
 
@@ -1368,15 +1016,15 @@ el.form?.addEventListener('submit', async (e) => {
 
   const amountCents = parseAmountToCents(raw.amount);
   if (!raw.amount || isNaN(amountCents)) {
-    alert('Importe inválido');
+    notify('Importe inválido', { type: 'warning' });
     return;
   }
   if (!raw.date) {
-    alert('Fecha requerida');
+    notify('Fecha requerida', { type: 'warning' });
     return;
   }
   if (raw.recurringFreq && raw.recurringEndsOn && raw.recurringEndsOn < raw.date) {
-    alert('La fecha "Hasta" de la repetición no puede ser anterior a la fecha del movimiento.');
+    notify('La fecha "Hasta" de la repetición no puede ser anterior a la fecha del movimiento.', { type: 'warning' });
     return;
   }
 
@@ -1417,7 +1065,7 @@ el.form?.addEventListener('submit', async (e) => {
     recurringEndsOn
   };
   if (!isTransactionsReady()) {
-    alert('Firebase aún no está listo. Espera un momento y reintenta.');
+    notify('Cashly aún se está conectando. Espera un momento y vuelve a intentarlo.', { type: 'warning' });
     return;
   }
 
@@ -1425,15 +1073,15 @@ el.form?.addEventListener('submit', async (e) => {
 
   if (type === 'transfer') {
     if (!payload.fromAccountId || !payload.toAccountId) {
-      alert('Selecciona la cuenta de origen y la de destino.');
+      notify('Selecciona la cuenta de origen y la de destino.', { type: 'warning' });
       return;
     }
     if (payload.fromAccountId === payload.toAccountId) {
-      alert('La cuenta de origen y la de destino deben ser distintas.');
+      notify('La cuenta de origen y la de destino deben ser distintas.', { type: 'warning' });
       return;
     }
   } else if (!editingId && !payload.accountId) {
-    alert('Selecciona una cuenta para el movimiento.');
+    notify('Selecciona una cuenta para el movimiento.', { type: 'warning' });
     return;
   }
 
@@ -1469,11 +1117,11 @@ el.form?.addEventListener('submit', async (e) => {
   try {
     const result = await saveTransaction(payload, editingId, { applyToFuture });
     if (result?.truncatedAt) {
-      alert(`La repetición se ha generado hasta el ${result.truncatedAt} (límite máximo). Podrás ampliarla más adelante editando el movimiento original.`);
+      notify(`La repetición se ha generado hasta el ${result.truncatedAt} (límite máximo). Podrás ampliarla más adelante editando el movimiento original.`, { type: 'info' });
     }
   } catch (e2) {
     console.error(e2);
-    alert('Error al guardar: ' + (e2?.message || e2));
+    notifyError('Error al guardar', e2);
   } finally {
     // 3️⃣ Ocultar pantalla de carga al terminar
     hideSplash();
@@ -1484,7 +1132,7 @@ el.form?.addEventListener('submit', async (e) => {
 
 
 // =============================
-// R3. Vista completa de movimientos
+// 7. Vista completa de movimientos
 // =============================
 const r3MovementState = { filter: 'all', search: '' };
 
@@ -1558,92 +1206,9 @@ function initR3Movements() {
 window.addEventListener('DOMContentLoaded', initR3Movements);
 
 
-// =============================
-// R4. Estadísticas
-// =============================
-function renderStatsCategories() {
-  const canvas = document.getElementById('statsCategoryChart');
-  const legend = document.getElementById('statsCategoryLegend');
-  if (!canvas || !legend) return;
-  const byCategory = {};
-  let total = 0;
-  getVisibleMonthTxs().forEach(tx => {
-    if (tx.type !== 'expense') return;
-    const amount = tx.amountCents || 0;
-    total += amount;
-    const id = tx.categoryId || 'other_exp';
-    byCategory[id] = (byCategory[id] || 0) + amount;
-  });
-  document.getElementById('statsCategoryTotal').textContent = centsToEUR(total);
-  const entries = Object.entries(byCategory).filter(([,v]) => v > 0).sort((a,b) => b[1]-a[1]);
-  legend.innerHTML = entries.length ? entries.map(([id,cents]) => {
-    const cat = CATEGORY_BY_ID[id] || {name:'Otros gastos',emoji:'•'};
-    const pct = total ? (cents/total*100).toFixed(1) : '0.0';
-    return `<div class="stats-legend-row"><span>${escapeHtml(cat.emoji)} ${escapeHtml(cat.name)}</span><strong>${centsToEUR(cents)} <small>${pct}%</small></strong></div>`;
-  }).join('') : '<div class="stats-empty">No hay gastos este mes.</div>';
-  if (state.statsCategoryChart) state.statsCategoryChart.destroy();
-  if (!entries.length) { state.statsCategoryChart = null; return; }
-  state.statsCategoryChart = new Chart(canvas.getContext('2d'), {
-    type:'doughnut',
-    data:{
-      labels:entries.map(([id]) => CATEGORY_BY_ID[id]?.name || 'Otros gastos'),
-      datasets:[{data:entries.map(([,c]) => c/100),backgroundColor:entries.map((_,i)=>CHART_COLORS[i%CHART_COLORS.length]),borderWidth:0}]
-    },
-    options:{responsive:true,maintainAspectRatio:false,cutout:'70%',plugins:{legend:{display:false}}}
-  });
-}
-
-function renderStatsHistory() {
-  const canvas = document.getElementById('statsHistoryChart');
-  if (!canvas) return;
-  const { labels, income, expense, balance } = buildHistorySeries(8);
-  if (state.statsHistoryChart) state.statsHistoryChart.destroy();
-  if (!labels.length) { state.statsHistoryChart = null; return; }
-  state.statsHistoryChart = new Chart(canvas.getContext('2d'), {
-    type:'bar',
-    data:{labels,datasets:[
-      {label:'Ingresos',data:income,backgroundColor:COLOR_HISTORY_INCOME,borderRadius:5},
-      {label:'Gastos',data:expense,backgroundColor:COLOR_HISTORY_EXPENSE,borderRadius:5},
-      {label:'Balance',data:balance,type:'line',borderColor:COLOR_HISTORY_BALANCE,backgroundColor:COLOR_HISTORY_BALANCE,tension:.28,pointRadius:3}
-    ]},
-    options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:{labels:{color:'#cbd5e1'}}},scales:{x:{ticks:{color:'#94a3b8'},grid:{display:false}},y:{ticks:{color:'#94a3b8'},grid:{color:'rgba(148,163,184,.10)'}}}}
-  });
-}
-
-function renderStatsAccounts() {
-  const root = document.getElementById('statsAccountsList');
-  if (!root) return;
-  const expenses = getVisibleMonthTxs().filter(tx => tx.type === 'expense');
-  const totals = new Map();
-  expenses.forEach(tx => totals.set(tx.accountId || '', (totals.get(tx.accountId || '') || 0) + (tx.amountCents || 0)));
-  const total = expenses.reduce((s,tx)=>s+(tx.amountCents||0),0);
-  const rows = state.accounts.map(account => ({account,cents:totals.get(account.id)||0})).sort((a,b)=>b.cents-a.cents);
-  root.innerHTML = rows.length ? rows.map(({account,cents}) => {
-    const pct = total ? cents/total*100 : 0;
-    return `<div class="stats-account-row"><div class="stats-account-row__top"><span>${account.type === 'cash' ? '💶' : '🏦'} ${escapeHtml(account.name)}</span><strong>${centsToEUR(cents)} <small>${pct.toFixed(1)}%</small></strong></div><div class="stats-account-bar"><span style="width:${Math.min(100,pct)}%"></span></div></div>`;
-  }).join('') : '<div class="stats-empty">No hay cuentas.</div>';
-}
-
-function renderStatistics() {
-  const label = document.getElementById('statsMonthLabel');
-  if (label) label.textContent = el.currentMonth?.textContent || '';
-  renderStatsCategories();
-  renderStatsHistory();
-  renderStatsAccounts();
-}
-
-function initR4Statistics() {
-  document.querySelectorAll('[data-stats-tab]').forEach(btn => btn.addEventListener('click', () => {
-    const tab = btn.dataset.statsTab;
-    document.querySelectorAll('[data-stats-tab]').forEach(x => x.classList.toggle('is-active', x === btn));
-    document.querySelectorAll('[data-stats-panel]').forEach(x => x.classList.toggle('is-active', x.dataset.statsPanel === tab));
-    if (tab === 'evolution') setTimeout(renderStatsHistory,0);
-  }));
-}
-window.addEventListener('DOMContentLoaded', initR4Statistics);
 
 // =============================
-// 7. Integración con Firebase
+// 8. Arranque: conexión con Firebase y carga de datos
 // =============================
 
 const pendingShortcutExpense = getShortcutExpenseFromUrl(todayISO);
@@ -1657,13 +1222,14 @@ document.addEventListener('firebase-ready', async () => {
   }
 
   try {
-    await initTransactionsListener((txList) => {
-      state.txs = txList;
-      refreshList();
-    });
+    // 1) Cuentas primero: sus fechas de saldo inicial deciden desde cuándo
+    //    hay que cargar movimientos.
+    let resolveAccountsReady;
+    const accountsReady = new Promise(resolve => { resolveAccountsReady = resolve; });
 
     await initAccountsListener((accountList) => {
       state.accounts = accountList;
+      resolveAccountsReady();
 
       // Mantiene sincronizado el selector si las cuentas cambian.
       if (!el.dlgTx?.open) {
@@ -1674,9 +1240,22 @@ document.addEventListener('firebase-ready', async () => {
       renderWealthCard();
       if (el.dlgAccounts?.open) renderAccountsBalanceDialog();
       if (el.dlgWealth?.open) renderWealthDialog();
+
+      // Si una cuenta tiene un saldo inicial más antiguo, ampliamos la carga
+      syncTransactionsWindow();
     });
 
+    await accountsReady;
     await ensureDefaultAccounts(todayISO());
+
+    // 2) Movimientos: solo la ventana necesaria (no todo el histórico)
+    await initTransactionsListener((txList) => {
+      state.txs = txList;
+      refreshList();
+    }, {
+      fromDate: computeRequiredFromDate(),
+      onError: (err) => notifyError('Error sincronizando movimientos', err)
+    });
 
     hideSplash();
 
@@ -1684,25 +1263,21 @@ document.addEventListener('firebase-ready', async () => {
       openShortcutExpenseDialog(pendingShortcutExpense);
     }
   } catch (err) {
-    console.error(err);
     hideSplash();
-
-    alert(
-      'Error inicializando datos: ' +
-      (err?.message || err)
-    );
+    notifyError('Error cargando tus datos', err);
   }
 });
 
 
 
 // =============================
-// 8. Copias de seguridad / CSV
+// 9. Copias de seguridad / CSV y atajos de Apple Pay
 // =============================
 initBackup({
   state,
   el,
   saveTransaction,
+  fetchAllTransactions,
   isTransactionsReady,
   todayISO,
   CATEGORY_BY_ID
@@ -1769,353 +1344,35 @@ function openShortcutExpenseDialog(expense) {
 // Limpieza avanzada de transacciones por rango de fechas
 // =============================
 
-/**
- * Limpia transacciones en un rango de fechas.
- *
- * @param {string|null|undefined} fromISO  Fecha inicio (YYYY-MM-DD) o null/undefined → desde el principio.
- * @param {string|null|undefined|boolean} toISOOrFlag
- *        - Si es string: fecha fin (YYYY-MM-DD) o null → hasta el final.
- *        - Si es boolean: se interpreta como removeAll (y no hay fecha fin).
- * @param {boolean} [maybeFlag]           Si se pasa, es el removeAll cuando el 2º parámetro es fecha.
- *
- * Formas válidas:
- *  cleanupDuplicateTransactions("2025-12-01");                 // desde 01/12 en adelante, SOLO duplicados
- *  cleanupDuplicateTransactions("2025-12-01", true);           // desde 01/12 en adelante, TODOS
- *  cleanupDuplicateTransactions("2025-12-01", "2100-12-30");   // entre 01/12 y 30/12/2100, SOLO duplicados
- *  cleanupDuplicateTransactions("2025-12-01", "2100-12-30", true); // mismo rango, TODOS
- *  cleanupDuplicateTransactions(null, "2025-12-31", true);     // desde el inicio hasta 31/12, TODOS
- */
-async function cleanupDuplicateTransactions(fromISO, toISOOrFlag, maybeFlag) {
-  if (!isTransactionsReady()) {
-    alert('Firebase aún no está listo');
-    return;
-  }
 
-  // --- Normalizar parámetros ---
-  let removeAll = false;
-  let toISO = null;
-
-  // Caso: cleanup("2025-12-01", true)
-  if (typeof toISOOrFlag === 'boolean') {
-    removeAll = toISOOrFlag;
-  } else {
-    toISO = toISOOrFlag || null;
-    if (typeof maybeFlag === 'boolean') {
-      removeAll = maybeFlag;
-    }
-  }
-
-  fromISO = fromISO || null;
-
-  if (!fromISO && !toISO) {
-    alert('Debes indicar al menos una fecha (desde, hasta o ambas)');
-    return;
-  }
-
-  let from = null;
-  let to = null;
-
-  if (fromISO) {
-    from = new Date(fromISO + 'T00:00:00');
-    if (isNaN(from)) {
-      alert('Fecha "desde" inválida. Usa YYYY-MM-DD');
-      return;
-    }
-  }
-
-  if (toISO) {
-    to = new Date(toISO + 'T23:59:59');
-    if (isNaN(to)) {
-      alert('Fecha "hasta" inválida. Usa YYYY-MM-DD');
-      return;
-    }
-  }
-
-  const seen = new Set();
-  const toDelete = [];
-  let totalInRange = 0;
-
-  for (const tx of state.txs) {
-    if (!tx?.id || !tx.date) continue;
-
-    const d = new Date(tx.date + 'T00:00:00');
-    if (isNaN(d)) continue;
-
-    if (from && d < from) continue;
-    if (to && d > to) continue;
-
-    totalInRange++;
-
-    if (removeAll) {
-      // MODO: borrar TODO en el rango
-      toDelete.push(tx.id);
-      continue;
-    }
-
-    // MODO: sólo duplicados
-    const key = [
-      tx.type,
-      tx.categoryId,
-      tx.amountCents,
-      (tx.note || '').trim().toLowerCase(),
-      tx.date
-    ].join('|');
-
-    if (seen.has(key)) {
-      toDelete.push(tx.id);
-    } else {
-      seen.add(key);
-    }
-  }
-
-  // Log de debug para la consola
-  console.log('[cleanupDuplicateTransactions] from:', fromISO, 'to:', toISO, 'removeAll:', removeAll);
-  console.log('[cleanupDuplicateTransactions] total en rango:', totalInRange, 'a borrar:', toDelete.length);
-
-  if (!toDelete.length) {
-    if (removeAll) {
-      alert(totalInRange === 0
-        ? 'No hay transacciones en ese rango'
-        : 'Hay transacciones en el rango pero ninguna ha sido marcada para borrar (revisa la lógica)'
-      );
-    } else {
-      alert('No se han encontrado transacciones duplicadas en ese rango');
-    }
-    return;
-  }
-
-  let desc = '';
-  if (fromISO && toISO) desc = `entre ${fromISO} y ${toISO}`;
-  else if (fromISO) desc = `desde ${fromISO} hasta el final`;
-  else if (toISO) desc = `desde el inicio hasta ${toISO}`;
-
-  const modo = removeAll ? 'TODAS las transacciones' : 'las transacciones duplicadas';
-  const ok = confirm(`Se van a borrar ${toDelete.length} ${modo} ${desc}. ¿Continuar?`);
-  if (!ok) return;
-
-  try {
-    await Promise.all(toDelete.map(id => deleteTransaction(id)));
-    alert(`Borradas ${toDelete.length} ${removeAll ? 'transacciones' : 'duplicados'} ${desc}.`);
-  } catch (err) {
-    console.error(err);
-    alert('Error borrando: ' + (err?.message || err));
-  }
-}
-
-window.cleanupDuplicateTransactions = cleanupDuplicateTransactions;
 
 
 // =============================
-// 9. Autenticación (login/registro)
+// 10. Autenticación (features/auth-ui.js)
 // =============================
 
-let authMode = 'login'; // 'login' | 'register'
-
-function setAuthMode(mode) {
-  authMode = mode;
-  const title = document.getElementById('authTitle');
-  if (!title) return;
-
-  if (mode === 'login') {
-    title.textContent = 'Iniciar sesión';
-    el.authSubmit.textContent = 'Entrar';
-    el.toggleMode.textContent = '¿No tienes cuenta? Regístrate';
-  } else {
-    title.textContent = 'Crear cuenta';
-    el.authSubmit.textContent = 'Registrarme';
-    el.toggleMode.textContent = '¿Ya tienes cuenta? Inicia sesión';
-  }
-}
-
-setAuthMode('login');
-
-el.toggleMode?.addEventListener('click', () => {
-  setAuthMode(authMode === 'login' ? 'register' : 'login');
-});
-
-el.authCancel?.addEventListener('click', () => {
-  el.authDialog?.close();
-});
-
-el.authForm?.addEventListener('submit', async (e) => {
-  e.preventDefault();
-
-  const email = el.authEmail.value.trim();
-  const password = el.authPassword.value;
-
-  if (!email || !password) {
-    alert('Email y contraseña requeridos');
-    return;
-  }
-
-  try {
-    const { auth, signInWithEmailAndPassword, createUserWithEmailAndPassword } =
-      window.__firebase || {};
-    if (!auth) {
-      alert('Firebase Auth no inicializado');
-      return;
-    }
-
-    if (authMode === 'login') {
-      await signInWithEmailAndPassword(auth, email, password);
-    } else {
-      await createUserWithEmailAndPassword(auth, email, password);
-    }
-
-    el.authDialog.close();
-  } catch (err) {
-    console.error(err);
-    alert('Error de autenticación: ' + (err?.message || err));
-  }
-});
-
-// Cerrar sesión (si añades un botón con id="btnLogout")
-const btnLogout = document.getElementById('btnLogout');
-btnLogout?.addEventListener('click', async () => {
-  try {
-    const { auth, signOut } = window.__firebase || {};
-    if (!auth) return;
-    await signOut(auth);
+initAuthUI({
+  onSignedOut: () => {
+    stopTransactionsListener();
+    stopAccountsListener();
     state.txs = [];
+    state.accounts = [];
     refreshList();
-    el.authInfo.textContent = 'Offline';
-    if (el.authDialog && !el.authDialog.open) {
-      el.authDialog.showModal();
-    }
-  } catch (err) {
-    console.error(err);
-    alert('Error al cerrar sesión: ' + (err?.message || err));
   }
 });
 
 // =============================
-// 10. OCR con Tesseract
+// 11. Importación por OCR (parser en features/ocr-parser.js)
 // =============================
 
-let tesseractLoaded = false;
-let TesseractModule = null;
 let ocrCandidates = [];
 
 // Carga perezosa de Tesseract la primera vez
-async function ensureTesseractLoaded() {
-  if (tesseractLoaded) return;
-
-  // CDN estándar
-  const mod = await import('https://cdn.jsdelivr.net/npm/tesseract.js@5.0.4/dist/tesseract.min.js');
-  TesseractModule = mod.default || mod;
-  tesseractLoaded = true;
-}
 
 // Detecta un importe y si es negativo (por guion)
-function findAmountToken(line) {
-  let s = line
-    .normalize('NFKC')
-    .replace(/[‐-–—−]/g, '-')
-    .replace(/\s+/g, ' ');
-
-  const negativeNear = (match) => {
-    const idx = match.index;
-    const context = s.slice(Math.max(0, idx - 3), idx);
-    return context.includes('-');
-  };
-
-  // Formato con espacio: "34 00€"
-  const spaced = /(\d{1,3})\s(\d{2})\s*€?/;
-  let m = spaced.exec(s);
-  if (m) {
-    const cents = parseInt(m[1] + m[2], 10);
-    return { cents, negative: negativeNear(m) };
-  }
-
-  // Formato normal: "1.234,56€" / "1234.56"
-  const normal = /(\d{1,4}(?:[.\s]\d{3})*(?:[.,]\d{2})|\d+[.,]\d{2})\s*€?/;
-  m = normal.exec(s);
-  if (m) {
-    const cents = parseAmountToCents(m[1]);
-    return { cents, negative: negativeNear(m) };
-  }
-
-  return null;
-}
 
 // Usa la fecha de hoy si no detectamos nada en el texto
-function parseLinesToTxs(lines) {
-  const out = [];
-  let currentDateISO = todayISO();
-  let lastDesc = '';
 
-  for (const lnRaw of lines) {
-    let ln = lnRaw.trim();
-    if (!ln) continue;
-
-    // Detectar fecha tipo "12/11/2025" o "2025-11-12"
-    const dateMatch =
-      ln.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/) ||
-      ln.match(/(\d{4})-(\d{2})-(\d{2})/);
-    if (dateMatch) {
-      let y, m, d;
-      if (dateMatch[1].length === 4) {
-        // YYYY-MM-DD
-        y = parseInt(dateMatch[1], 10);
-        m = parseInt(dateMatch[2], 10);
-        d = parseInt(dateMatch[3], 10);
-      } else {
-        // DD/MM/YYYY
-        d = parseInt(dateMatch[1], 10);
-        m = parseInt(dateMatch[2], 10);
-        y = parseInt(dateMatch[3].length === 2 ? '20' + dateMatch[3] : dateMatch[3], 10);
-      }
-      currentDateISO = `${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
-      lastDesc = '';
-      continue;
-    }
-
-    const tok = findAmountToken(ln);
-    if (!tok || !Number.isFinite(tok.cents) || Math.abs(tok.cents) === 0) {
-      if (/[A-Za-zÁÉÍÓÚáéíóúñÑ]/.test(ln)) lastDesc = ln;
-      continue;
-    }
-
-    const type = tok.negative ? 'expense' : 'income';
-    const amountCents = Math.abs(tok.cents);
-
-    let note = ln.replace(/\s*[€]?\s*[\d\s.,−–—-]{3,}\s*€?\s*$/, '').trim();
-    if (note.length < 4 && lastDesc) note = lastDesc;
-
-    out.push({
-      type,
-      amountCents,
-      date: currentDateISO,
-      merchant: note || 'Movimiento',
-      categoryId: type === 'expense' ? 'other_exp' : 'other_inc'
-    });
-  }
-
-  return out;
-}
-
-function parseTextToCandidates(text) {
-  const lines = text.split(/\r?\n/);
-  const txs = parseLinesToTxs(lines);
-  if (txs.length) return txs;
-
-  // Fallback: si no hubo fechas ni nada claro, toma HOY
-  const out = [];
-  for (const ln of lines) {
-    const tok = findAmountToken(ln);
-    if (tok && Number.isFinite(tok.cents) && Math.abs(tok.cents) > 0) {
-      const type = tok.negative ? 'expense' : 'income';
-      out.push({
-        type,
-        amountCents: Math.abs(tok.cents),
-        date: todayISO(),
-        merchant: 'Detectado por OCR',
-        categoryId: type === 'expense' ? 'other_exp' : 'other_inc'
-      });
-    }
-  }
-  return out;
-}
 
 // Render de candidatos en el diálogo OCR
 function renderCandidatesForImport(candidates) {
@@ -2232,7 +1489,7 @@ el.ocrFiles?.addEventListener('change', async (e) => {
   el.ocrImport.disabled = true;
 
   try {
-    await ensureTesseractLoaded();
+    const TesseractModule = await ensureTesseractLoaded();
 
     const results = [];
 
@@ -2273,7 +1530,7 @@ el.ocrFiles?.addEventListener('change', async (e) => {
     el.ocrStatus.textContent = `Detectados ${candidates.length} movimientos`;
   } catch (err) {
     console.error(err);
-    alert('Error OCR: ' + (err?.message || err));
+    notifyError('Error OCR', err);
     el.dlgOcr.close();
   } finally {
     el.ocrFiles.value = '';
@@ -2283,13 +1540,13 @@ el.ocrFiles?.addEventListener('change', async (e) => {
 // Importar candidatos seleccionados
 el.ocrImport?.addEventListener('click', async () => {
   if (!isTransactionsReady()) {
-    alert('Firebase aún no está listo');
+    notify('Cashly aún se está conectando. Espera un momento y vuelve a intentarlo.', { type: 'warning' });
     return;
   }
 
   const accountId = el.ocrAccount?.value || '';
   if (!accountId) {
-    alert('Selecciona la cuenta en la que quieres importar los movimientos.');
+    notify('Selecciona la cuenta en la que quieres importar los movimientos.', { type: 'warning' });
     return;
   }
 
@@ -2320,7 +1577,7 @@ el.ocrImport?.addEventListener('click', async () => {
   });
 
   if (!toImport.length) {
-    alert('No hay movimientos seleccionados');
+    notify('No hay movimientos seleccionados', { type: 'warning' });
     return;
   }
 
@@ -2332,12 +1589,12 @@ el.ocrImport?.addEventListener('click', async () => {
     ocrCandidates = [];
   } catch (err) {
     console.error(err);
-    alert('Error importando movimientos: ' + (err?.message || err));
+    notifyError('Error importando movimientos', err);
   }
 });
 
 // =============================
-// 11. Diálogo de histórico
+// 12. Diálogos de cuentas, patrimonio e histórico
 // =============================
 
 function openAccountsDialog() {
@@ -2367,14 +1624,14 @@ el.btnCancelBalanceAdjustment?.addEventListener('click', () => el.dlgBalanceAdju
 el.btnSaveBalanceAdjustment?.addEventListener('click', async () => {
   const accountId = el.dlgBalanceAdjustment?.dataset.accountId;
   const real = parseAmountToCents(el.adjustRealBalance?.value || '');
-  if (!accountId || Number.isNaN(real)) { alert('Introduce un saldo real válido.'); return; }
+  if (!accountId || Number.isNaN(real)) { notify('Introduce un saldo real válido.', { type: 'warning' }); return; }
   try {
     const changed = await saveBalanceAdjustment(accountId, real, el.adjustNote?.value.trim() || '');
     el.dlgBalanceAdjustment?.close();
-    if (!changed) { alert('El saldo ya coincide con Cashly.'); return; }
+    if (!changed) { notify('El saldo ya coincide con Cashly.', { type: 'info' }); return; }
     // El listener de Firestore refrescará los saldos; cerramos el detalle para evitar mostrar datos antiguos.
     el.dlgAccountDetail?.close();
-  } catch (err) { console.error(err); alert('Error ajustando saldo: ' + (err?.message || err)); }
+  } catch (err) { console.error(err); notifyError('Error ajustando saldo', err); }
 });
 
 el.btnCloseAccountDetail?.addEventListener('click', () => el.dlgAccountDetail?.close());
@@ -2398,7 +1655,9 @@ el.btnCloseHistory?.addEventListener('click', () => {
 });
 
 
-// R1 navigation shell: existing dialogs/features are reused in this first redesign step.
+// =============================
+// 13. Navegación entre pestañas
+// =============================
 function initR1Navigation(){
   const setActive = (target) => {
     document.querySelectorAll('[data-r1-nav]').forEach(btn => {

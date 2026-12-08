@@ -52,6 +52,14 @@ function mapDocToAccount(docSnap) {
   };
 }
 
+/** Deja de escuchar cambios de cuentas (al cerrar sesión). */
+export function stopAccountsListener() {
+  if (_unsubscribe) {
+    _unsubscribe();
+    _unsubscribe = null;
+  }
+}
+
 export function isAccountsReady() {
   return !!(_db && _user && _col && _fs);
 }

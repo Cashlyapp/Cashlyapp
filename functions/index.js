@@ -6,8 +6,6 @@ const crypto = require("crypto");
 admin.initializeApp();
 
 const db = admin.firestore();
-const shortcutSecret = defineSecret("CASHLY_SHORTCUT_SECRET");
-const cashlyUserUid = defineSecret("CASHLY_USER_UID");
 const adminSecret = defineSecret("CASHLY_ADMIN_SECRET");
 
 const DEFAULT_CATEGORY_RULES = {
@@ -1072,24 +1070,9 @@ async function parseVoiceText(text) {
 }
 
 /**
- * Compara dos cadenas en tiempo constante.
- * @param {string} a
- * @param {string} b
- * @return {boolean}
- */
-function safeEqual(a, b) {
-  const bufA = Buffer.from(String(a || ""));
-  const bufB = Buffer.from(String(b || ""));
-  if (bufA.length !== bufB.length || bufA.length === 0) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-/**
  * Resuelve a qué usuario pertenece el token de un atajo.
  * - Token personal (generado en la app): se busca su hash en
  *   shortcutTokens/{sha256(token)} → uid.
- * - Token antiguo compartido (CASHLY_SHORTCUT_SECRET): se mantiene por
- *   compatibilidad y apunta a CASHLY_USER_UID.
  * @param {object} req
  * @return {Promise<string|null>} uid o null si el token no es válido
  */
@@ -1099,10 +1082,6 @@ async function resolveUserIdFromRequest(req) {
       (req.body && req.body.secret),
   );
   if (!supplied) return null;
-
-  if (safeEqual(supplied, shortcutSecret.value())) {
-    return normalizeText(cashlyUserUid.value()) || null;
-  }
 
   const tokenHash = crypto
       .createHash("sha256")
@@ -1116,7 +1095,6 @@ async function resolveUserIdFromRequest(req) {
 
 exports.addTransaction = onRequest(
     {
-      secrets: [shortcutSecret, cashlyUserUid],
       region: "europe-west1",
     },
     async (req, res) => {
@@ -1243,7 +1221,6 @@ exports.addTransaction = onRequest(
 exports.parseVoiceTransaction = onRequest(
     {
       region: "europe-west1",
-      secrets: [shortcutSecret, cashlyUserUid],
     },
     async (req, res) => {
       try {
@@ -1289,10 +1266,6 @@ exports.parseVoiceTransaction = onRequest(
 exports.addVoiceTransaction = onRequest(
     {
       region: "europe-west1",
-      secrets: [
-        shortcutSecret,
-        cashlyUserUid,
-      ],
     },
     async (req, res) => {
       try {

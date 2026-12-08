@@ -1,3 +1,5 @@
+import { notifyError } from './app/notify.js';
+
 // Configuración de tu proyecto Firebase
 const firebaseConfig = {
   apiKey: "AIzaSyBHwehIYeWXOEZJdmOW5ZssPJ88bt0V3wY",
@@ -44,5 +46,5 @@ import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js').then(({ ini
   });
 }).catch(err => {
   console.error(err);
-  alert('Error cargando Firebase. Revisa firebase.js');
+  notifyError('No se ha podido cargar Cashly. Revisa la conexión y recarga la página', err);
 });
