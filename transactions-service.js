@@ -30,6 +30,137 @@ function normalizeMerchantKey(value) {
     .toLowerCase();
 }
 
+// =============================
+// Recurrencias
+// =============================
+
+// Límite de seguridad de cuotas generadas por adelantado
+const MAX_YEARS_BY_FREQ = { monthly: 10, weekly: 3 };
+
+function addYearsISO(iso, years) {
+  const d = new Date(iso + 'T00:00:00');
+  d.setFullYear(d.getFullYear() + years);
+  return toLocalISODate(d);
+}
+
+/**
+ * Devuelve las fechas de las cuotas posteriores a startISO (sin incluirla).
+ * - Mensual: mismo día del mes que la fecha inicial (si el mes es más corto,
+ *   el último día del mes: 31 → 30 / 28...).
+ * - Semanal: cada 7 días.
+ * @returns {{dates: string[], truncatedAt: (string|null)}}
+ */
+export function buildOccurrenceDates(startISO, freq, endsOnISO) {
+  const start = new Date(startISO + 'T00:00:00');
+  if (Number.isNaN(start.getTime()) || !MAX_YEARS_BY_FREQ[freq]) {
+    return { dates: [], truncatedAt: null };
+  }
+
+  const maxEnd = addYearsISO(startISO, MAX_YEARS_BY_FREQ[freq]);
+  let end = /^\d{4}-\d{2}-\d{2}$/.test(endsOnISO || '') ? endsOnISO : addYearsISO(startISO, 1);
+  let truncatedAt = null;
+  if (end > maxEnd) {
+    truncatedAt = maxEnd;
+    end = maxEnd;
+  }
+
+  const dates = [];
+  const day = start.getDate();
+  for (let i = 1; ; i++) {
+    let d;
+    if (freq === 'monthly') {
+      const y = start.getFullYear();
+      const m = start.getMonth() + i;
+      const lastDay = new Date(y, m + 1, 0).getDate();
+      d = new Date(y, m, Math.min(day, lastDay));
+    } else {
+      d = new Date(start);
+      d.setDate(d.getDate() + 7 * i);
+    }
+    const iso = toLocalISODate(d);
+    if (iso > end) break;
+    dates.push(iso);
+  }
+  return { dates, truncatedAt };
+}
+
+// Campos que se copian del movimiento original a cada cuota
+function instanceFields(tx) {
+  return {
+    type: tx.type,
+    amountCents: tx.amountCents,
+    categoryId: tx.categoryId ?? null,
+    merchant: tx.merchant || '',
+    accountId: tx.accountId ?? null,
+    fromAccountId: null,
+    toAccountId: null,
+    paymentCard: tx.paymentCard || '',
+    note: tx.note || '',
+    source: tx.source || 'manual'
+  };
+}
+
+// Ejecuta operaciones en lotes (Firestore admite 500 por lote)
+async function commitInBatches(ops) {
+  const { writeBatch } = _fs;
+  for (let i = 0; i < ops.length; i += 450) {
+    const batch = writeBatch(_db);
+    ops.slice(i, i + 450).forEach(op => op(batch));
+    await batch.commit();
+  }
+}
+
+function sameRecurring(a, b) {
+  return (a?.freq || '') === (b?.freq || '') && (a?.endsOn || '') === (b?.endsOn || '');
+}
+
+/**
+ * Devuelve las cuotas (no el original) de la serie a la que pertenece un movimiento.
+ * Soporta series antiguas sin seriesId: se localizan por tipo, categoría, importe,
+ * cuenta y comercio, con fecha día 1 posterior al original y dentro del fin.
+ */
+async function findSeriesInstances(txId, txData) {
+  const { query, where, getDocs } = _fs;
+  const seriesId = txData.seriesId || null;
+
+  if (seriesId) {
+    const snap = await getDocs(query(_col, where('seriesId', '==', seriesId)));
+    return snap.docs
+      .filter(d => d.id !== seriesId)
+      .map(d => ({ ref: d.ref, id: d.id, ...mapDocToTx(d) }));
+  }
+
+  // Serie antigua: solo si este movimiento es el original
+  if (!txData.recurring || !txData.recurring.freq) return [];
+  const origin = mapDocToTx({ id: txId, data: () => txData });
+  const snap = await getDocs(query(
+    _col,
+    where('type', '==', txData.type),
+    where('amountCents', '==', txData.amountCents)
+  ));
+  const endsOn = txData.recurring.endsOn || '9999-12-31';
+  return snap.docs
+    .map(d => ({ ref: d.ref, id: d.id, raw: d.data() || {}, ...mapDocToTx(d) }))
+    .filter(t =>
+      t.id !== txId &&
+      !t.raw.seriesId &&
+      !t.raw.recurring &&
+      (t.categoryId ?? null) === (txData.categoryId ?? null) &&
+      (t.accountId ?? null) === (txData.accountId ?? null) &&
+      (t.merchant || '') === (txData.merchant || '') &&
+      t.date > origin.date &&
+      t.date <= endsOn &&
+      t.date.endsWith('-01')
+    );
+}
+
+/**
+ * Indica si un movimiento (en memoria) forma parte de una serie recurrente.
+ */
+export function isPartOfSeries(tx) {
+  return !!(tx && (tx.seriesId || (tx.recurring && tx.recurring.freq)));
+}
+
 /**
  * @typedef {Object} InternalTx
  * @property {string} id
@@ -45,6 +176,7 @@ function normalizeMerchantKey(value) {
  * @property {string} [note]
  * @property {'manual'|'apple_pay'|'ocr'|'import'} [source]
  * @property {{freq: 'monthly'|'weekly', endsOn: (string|null)}|null} [recurring]
+ * @property {string} [seriesId] id del movimiento original de la serie recurrente
  */
 function mapDocToTx(docSnap) {
   const data = docSnap.data() || {};
@@ -137,16 +269,15 @@ export async function initTransactionsListener(callbackOnData) {
 /**
  * Crea o actualiza una transacción
  * formData es el objeto que ya construyes en main.js
+ * options.applyToFuture: al editar un movimiento de una serie, aplica también
+ *   los cambios (importe, categoría, cuenta...) a sus cuotas futuras.
+ * Devuelve { truncatedAt } si la serie se ha recortado por el límite de seguridad.
  */
-export async function saveTransaction(formData, editingId) {
+export async function saveTransaction(formData, editingId, options = {}) {
   ensureReady();
   const {
-    addDoc,
     serverTimestamp,
     doc,
-    query,
-    where,
-    getDocs,
     runTransaction
   } = _fs;
 
@@ -183,6 +314,8 @@ export async function saveTransaction(formData, editingId) {
     );
 
     const merchantKey = normalizeMerchantKey(baseTx.merchant);
+    let previousTx = null;
+    let finalTx = null;
 
     await runTransaction(_db, async (transaction) => {
       const currentTxSnapshot = await transaction.get(txRef);
@@ -192,6 +325,7 @@ export async function saveTransaction(formData, editingId) {
       }
 
       const currentTx = currentTxSnapshot.data() || {};
+      previousTx = currentTx;
 
       const currentDefaultCategory =
         currentTx.type === 'income'
@@ -248,7 +382,10 @@ export async function saveTransaction(formData, editingId) {
           ? (currentTx.accountId ?? null)
           : baseTx.accountId;
 
-      transaction.update(txRef, {
+      // Una cuota de una serie no es el "original": no guarda regla de recurrencia
+      const isInstance = !!currentTx.seriesId && currentTx.seriesId !== editingId;
+
+      finalTx = {
         type: baseTx.type,
         amountCents: baseTx.amountCents,
         categoryId: baseTx.categoryId,
@@ -260,106 +397,127 @@ export async function saveTransaction(formData, editingId) {
         paymentCard: baseTx.paymentCard,
         note: baseTx.note,
         source: baseTx.source,
-        recurring: baseTx.recurring
-      });
+        recurring: isInstance ? null : baseTx.recurring
+      };
+
+      transaction.update(txRef, finalTx);
     });
 
+    return syncSeriesAfterEdit(editingId, previousTx, finalTx, options);
+  }
+
+  // 2) ALTA: creamos la transacción "base" (y sus cuotas en el mismo lote)
+  const txRef = doc(_col);
+  const origin = { ...baseTx, createdAt: serverTimestamp() };
+  if (baseTx.recurring) origin.seriesId = txRef.id;
+
+  const ops = [batch => batch.set(txRef, origin)];
+  let truncatedAt = null;
+
+  if (baseTx.recurring) {
+    const occ = buildOccurrenceDates(baseTx.date, baseTx.recurring.freq, baseTx.recurring.endsOn);
+    truncatedAt = occ.truncatedAt;
+    for (const date of occ.dates) {
+      ops.push(batch => batch.set(doc(_col), {
+        ...instanceFields(baseTx),
+        date,
+        recurring: null,
+        seriesId: txRef.id,
+        createdAt: serverTimestamp()
+      }));
+    }
+  }
+
+  await commitInBatches(ops);
+  return { truncatedAt };
+}
+
+/**
+ * Tras editar un movimiento, mantiene su serie coherente:
+ * - Si es el original y cambia la repetición (o la fecha): borra las cuotas
+ *   futuras (posteriores a hoy) y las vuelve a generar.
+ * - Si se quita la repetición: borra las cuotas futuras.
+ * - Si se pide applyToFuture: copia los cambios a las cuotas posteriores.
+ */
+async function syncSeriesAfterEdit(txId, previousTx, finalTx, { applyToFuture = false } = {}) {
+  const { doc, updateDoc, serverTimestamp } = _fs;
+  const today = toLocalISODate(new Date());
+  const isOrigin = !previousTx.seriesId || previousTx.seriesId === txId;
+  const result = { truncatedAt: null };
+
+  const recurrenceChanged = isOrigin && (
+    !sameRecurring(previousTx.recurring, finalTx.recurring) ||
+    (finalTx.recurring && previousTx.date !== finalTx.date)
+  );
+
+  if (recurrenceChanged) {
+    const instances = await findSeriesInstances(txId, previousTx);
+    const ops = instances
+      .filter(t => t.date > today)
+      .map(t => batch => batch.delete(t.ref));
+
+    // Las cuotas pasadas que se conservan pasan a la serie nueva / quedan sueltas
+    const keptPast = instances.filter(t => t.date <= today);
+
+    if (finalTx.recurring) {
+      const occ = buildOccurrenceDates(finalTx.date, finalTx.recurring.freq, finalTx.recurring.endsOn);
+      result.truncatedAt = occ.truncatedAt;
+      // Solo regeneramos fechas que aún no han llegado y que no existan ya
+      const pastDates = new Set(keptPast.map(t => t.date));
+      for (const date of occ.dates) {
+        if (date <= today || pastDates.has(date)) continue;
+        ops.push(batch => batch.set(doc(_col), {
+          ...instanceFields(finalTx),
+          date,
+          recurring: null,
+          seriesId: txId,
+          createdAt: serverTimestamp()
+        }));
+      }
+      ops.push(batch => batch.update(doc(_col, txId), { seriesId: txId }));
+      keptPast.forEach(t => ops.push(batch => batch.update(t.ref, { seriesId: txId })));
+    }
+
+    await commitInBatches(ops);
+    return result;
+  }
+
+  if (applyToFuture) {
+    const instances = await findSeriesInstances(txId, previousTx);
+    const fields = instanceFields(finalTx);
+    delete fields.source;
+    const ops = instances
+      .filter(t => t.date > previousTx.date && t.id !== txId)
+      .map(t => batch => batch.update(t.ref, fields));
+    await commitInBatches(ops);
+  }
+
+  return result;
+}
+
+/**
+ * Elimina una transacción por id.
+ * options.withFuture: borra también las cuotas posteriores de su serie.
+ */
+export async function deleteTransaction(id, options = {}) {
+  ensureReady();
+  const { doc, deleteDoc, getDoc } = _fs;
+  const ref = doc(_db, 'users', _user.uid, 'transactions', id);
+
+  if (!options.withFuture) {
+    await deleteDoc(ref);
     return;
   }
 
-  // 2) ALTA: creamos la transacción "base"
-  await addDoc(_col, {
-  type: baseTx.type,
-  amountCents: baseTx.amountCents,
-  categoryId: baseTx.categoryId,
-  date: baseTx.date,
-  merchant: baseTx.merchant,
-  accountId: baseTx.accountId,
-  fromAccountId: baseTx.fromAccountId,
-  toAccountId: baseTx.toAccountId,
-  paymentCard: baseTx.paymentCard,
-  note: baseTx.note,
-  source: baseTx.source,
-  recurring: baseTx.recurring,
-  createdAt: serverTimestamp()
-});
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return;
+  const data = snap.data() || {};
+  const date = mapDocToTx(snap).date;
 
-  // 3) Si es recurrente mensual → generamos futuras cuotas
-  if (baseTx.recurring && baseTx.recurring.freq === 'monthly') {
-    let endsDate = null;
-
-    if (baseTx.recurring.endsOn) {
-      // endsOn viene como "YYYY-MM-DD" → lo llevamos al final de ese día
-      const tmp = new Date(baseTx.recurring.endsOn + 'T23:59:59');
-      if (!Number.isNaN(tmp.getTime())) {
-        endsDate = tmp;
-      }
-    }
-
-    // Si falla la fecha, nos salimos
-    const start = new Date(baseTx.date + 'T00:00:00');
-    if (Number.isNaN(start.getTime())) return;
-
-    // Seguridad: máximo 12 meses vista
-    const fallbackEnd = new Date(start);
-    fallbackEnd.setFullYear(fallbackEnd.getFullYear() + 1);
-
-    if (!endsDate || endsDate > fallbackEnd) {
-      endsDate = fallbackEnd;
-    }
-
-    // Cursor: primer día del mes de la fecha inicial
-    let cursor = new Date(start.getFullYear(), start.getMonth(), 1);
-
-    while (true) {
-      // Siguiente mes, SIEMPRE día 1
-      cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
-      if (cursor > endsDate) break;
-
-      const futureDate = toLocalISODate(cursor);
-
-      // 🔍 Evitar duplicados:
-      // si ya hay un movimiento con mismo tipo + categoría + importe + fecha, no creamos otro
-      const dupQuery = query(
-        _col,
-        where('type', '==', baseTx.type),
-        where('categoryId', '==', baseTx.categoryId),
-        where('amountCents', '==', baseTx.amountCents),
-        where('date', '==', futureDate)
-      );
-
-      const dupSnap = await getDocs(dupQuery);
-      if (!dupSnap.empty) {
-        // Ya existe algo igual para ese día → saltamos ese mes
-        continue;
-      }
-
-      // Crear la cuota futura
-      await addDoc(_col, {
-  type: baseTx.type,
-  amountCents: baseTx.amountCents,
-  categoryId: baseTx.categoryId,
-  date: futureDate,
-  merchant: baseTx.merchant || '',
-  accountId: baseTx.accountId,
-  fromAccountId: null,
-  toAccountId: null,
-  paymentCard: baseTx.paymentCard || '',
-  note: baseTx.note || '',
-  source: baseTx.source || 'manual',
-  recurring: null,
-  createdAt: serverTimestamp()
-});
-    }
-  }
-}
-
-
-/**
- * Elimina una transacción por id
- */
-export async function deleteTransaction(id) {
-  ensureReady();
-  const { doc, deleteDoc } = _fs;
-  await deleteDoc(doc(_db, 'users', _user.uid, 'transactions', id));
+  const instances = await findSeriesInstances(id, data);
+  const ops = instances
+    .filter(t => t.date > date)
+    .map(t => batch => batch.delete(t.ref));
+  ops.push(batch => batch.delete(ref));
+  await commitInBatches(ops);
 }

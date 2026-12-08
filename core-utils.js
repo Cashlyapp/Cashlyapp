@@ -15,7 +15,12 @@ export const monthNames = [
   'Jul','Ago','Sep','Oct','Nov','Dic'
 ];
 
-export const todayISO = () => new Date().toISOString().slice(0, 10);
+// Fecha de HOY en hora local (toISOString usa UTC y entre las 00:00 y la 01:00
+// en España devolvía el día anterior).
+export const todayISO = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 /**
  * Convierte un Date a clave de mes: "YYYY-MM"
@@ -52,4 +57,20 @@ export function parseAmountToCents(value) {
  */
 export function centsToEUR(cents) {
   return fmtEUR.format((cents || 0) / 100);
+}
+
+/**
+ * Escapa texto para insertarlo de forma segura dentro de HTML (innerHTML).
+ * Evita que un comercio, nota o nombre de cuenta con "<", ">", comillas...
+ * rompa la pantalla o ejecute código.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }

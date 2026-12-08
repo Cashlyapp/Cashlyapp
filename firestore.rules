@@ -1,0 +1,48 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /users/{userId}/transactions/{docId} {
+      allow read, write:
+        if request.auth != null &&
+           request.auth.uid == userId;
+    }
+
+    match /users/{userId}/accounts/{accountId} {
+      allow read, write:
+        if request.auth != null &&
+           request.auth.uid == userId;
+    }
+
+    match /users/{userId}/merchantRules/{merchantKey} {
+      allow read, create:
+        if request.auth != null &&
+           request.auth.uid == userId;
+
+      allow update, delete: if false;
+    }
+
+    // NUEVO: referencia al token de atajos del propio usuario
+    match /users/{userId}/private/shortcut {
+      allow read, write:
+        if request.auth != null &&
+           request.auth.uid == userId;
+    }
+
+    // NUEVO: índice hash del token → usuario, que consulta el servidor.
+    // Cada usuario solo puede crear/borrar/leer los suyos; nadie puede listarlos.
+    match /shortcutTokens/{tokenHash} {
+      allow get, delete:
+        if request.auth != null &&
+           resource.data.uid == request.auth.uid;
+
+      allow create:
+        if request.auth != null &&
+           request.resource.data.uid == request.auth.uid &&
+           request.resource.data.keys().hasOnly(['uid', 'createdAt']);
+
+      allow list, update: if false;
+    }
+  }
+}

@@ -1,3 +1,4 @@
+import { escapeHtml } from '../core-utils.js';
 export function normalizeMerchantName(value) {
   return String(value || '')
     .normalize('NFD')
@@ -88,8 +89,8 @@ export function initMerchantSuggestions({ state, el, CATEGORY_BY_ID, onBlurCateg
       button.className = 'merchant-suggestion';
       const category = CATEGORY_BY_ID[suggestion.categoryId];
       button.innerHTML = `
-        <span>${suggestion.merchant}</span>
-        <small>${category?.emoji || ''} ${category?.name || ''}</small>
+        <span>${escapeHtml(suggestion.merchant)}</span>
+        <small>${escapeHtml(category?.emoji || '')} ${escapeHtml(category?.name || '')}</small>
       `;
       button.addEventListener('mousedown', event => event.preventDefault());
       button.addEventListener('click', () => {

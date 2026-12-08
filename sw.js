@@ -1,5 +1,5 @@
 
-const CACHE_NAME = 'finanzas-cache-v3';
+const CACHE_NAME = 'finanzas-cache-v5';
 
 const ASSETS = [
   './',

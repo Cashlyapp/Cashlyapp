@@ -4,7 +4,8 @@ import {
   todayISO,
   toMonthKey,
   parseAmountToCents,
-  centsToEUR
+  centsToEUR,
+  escapeHtml
 } from './core-utils.js';
 
 import {
@@ -20,7 +21,8 @@ import {
   initTransactionsListener,
   saveTransaction,
   deleteTransaction,
-  isTransactionsReady
+  isTransactionsReady,
+  isPartOfSeries
 } from './transactions-service.js';
 
 import {
@@ -33,6 +35,7 @@ import {
 import { state, APP_VERSION } from './app/state.js';
 import { el } from './app/dom.js';
 import { initBackup } from './features/backup.js';
+import { initShortcutToken } from './features/shortcut-token.js';
 import { getShortcutExpenseFromUrl } from './features/shortcuts.js';
 import {
   suggestExpenseCategory,
@@ -336,7 +339,6 @@ function refreshList() {
   renderWealthCard();
   if (!document.getElementById('movementsView')?.hidden) renderAllMovements();
   if (!document.getElementById('statsView')?.hidden) renderStatistics();
-  if (!document.getElementById('wealthView')?.hidden) renderWealthPage();
   if (!document.getElementById('wealthView')?.hidden) renderWealthPage();
 
   // Si el diálogo de histórico está abierto, lo refrescamos
@@ -694,7 +696,7 @@ function updateTransactionFormMode() {
   if (el.merchantField) el.merchantField.hidden = isTransfer;
   if (el.accountField) el.accountField.hidden = isTransfer;
   if (el.categoryField) el.categoryField.hidden = isTransfer;
-  if (el.recurringField) el.recurringField.hidden = isTransfer;
+  if (el.recurringField) el.recurringField.hidden = isTransfer || el.dlgTx?.dataset.seriesInstance === '1';
   if (el.transferFields) el.transferFields.hidden = !isTransfer;
 
   if (el.selectCategory) el.selectCategory.required = !isTransfer;
@@ -780,11 +782,15 @@ if (el.donutCarousel) {
 function calculateAccountBalance(account) {
   let balance = Number(account.initialBalanceCents) || 0;
   const cutoff = account.initialBalanceDate || '';
+  const today = todayISO();
 
   for (const tx of state.txs) {
     // initialBalanceCents representa el saldo REAL al cierre de cutoff.
     // Por tanto solo aplicamos movimientos de días posteriores.
     if (cutoff && tx.date <= cutoff) continue;
+    // Las cuotas futuras de los recurrentes (generadas por adelantado) aún no
+    // han ocurrido: no deben restar del saldo actual.
+    if (tx.date > today) continue;
 
     const amount = Number(tx.amountCents) || 0;
     if (tx.type === 'transfer') {
@@ -822,7 +828,7 @@ function renderWealthCard() {
     item.className = 'wealth-account';
     const icon = account.type === 'cash' ? '💶' : '🏦';
     item.innerHTML = `
-      <span class="wealth-account__name">${icon} ${account.name}</span>
+      <span class="wealth-account__name">${icon} ${escapeHtml(account.name)}</span>
       <strong class="wealth-account__value">${centsToEUR(balance)}</strong>
     `;
     el.wealthBreakdown.appendChild(item);
@@ -900,7 +906,7 @@ function renderWealthDialog() {
     el.wealthDistribution.innerHTML = balances.map(({account,balance}) => {
       const pct = total > 0 && balance > 0 ? (balance / total * 100) : 0;
       const icon = account.type === 'cash' ? '💶' : '🏦';
-      return `<div class="wealth-dist-row"><div><strong>${icon} ${account.name}</strong><span>${centsToEUR(balance)}</span></div><strong>${pct.toFixed(1).replace('.', ',')}%</strong></div>`;
+      return `<div class="wealth-dist-row"><div><strong>${icon} ${escapeHtml(account.name)}</strong><span>${centsToEUR(balance)}</span></div><strong>${pct.toFixed(1).replace('.', ',')}%</strong></div>`;
     }).join('');
   }
 
@@ -927,7 +933,7 @@ function renderWealthDialog() {
       const pct = total > 0 && balance > 0 ? balance/total*100 : 0;
       const btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'wealth-account-row';
-      btn.innerHTML = `<span><strong>${account.type === 'cash' ? '💶' : '🏦'} ${account.name}</strong><small>${pct.toFixed(0)}% de tu dinero</small></span><span><strong>${centsToEUR(balance)}</strong><b>›</b></span>`;
+      btn.innerHTML = `<span><strong>${account.type === 'cash' ? '💶' : '🏦'} ${escapeHtml(account.name)}</strong><small>${pct.toFixed(0)}% de tu dinero</small></span><span><strong>${centsToEUR(balance)}</strong><b>›</b></span>`;
       btn.addEventListener('click', () => openAccountDetail(account.id));
       el.wealthAccountsList.appendChild(btn);
     }
@@ -949,7 +955,7 @@ function renderWealthPage() {
     distribution.innerHTML = balances.map(({account,balance}) => {
       const pct = total > 0 && balance > 0 ? balance / total * 100 : 0;
       const icon = account.type === 'cash' ? '💶' : '🏦';
-      return `<div class="wealth-page-dist-row"><div><strong>${icon} ${account.name}</strong><span>${centsToEUR(balance)}</span></div><strong>${pct.toFixed(1).replace('.', ',')}%</strong></div>`;
+      return `<div class="wealth-page-dist-row"><div><strong>${icon} ${escapeHtml(account.name)}</strong><span>${centsToEUR(balance)}</span></div><strong>${pct.toFixed(1).replace('.', ',')}%</strong></div>`;
     }).join('');
   }
 
@@ -982,7 +988,7 @@ function renderWealthPage() {
       const btn = document.createElement('button');
       btn.type='button';
       btn.className='wealth-page-account-row';
-      btn.innerHTML=`<span><strong>${account.type==='cash'?'💶':'🏦'} ${account.name}</strong><small>${pctAccount.toFixed(0)}% de tu dinero</small></span><span><strong>${centsToEUR(balance)}</strong><b>›</b></span>`;
+      btn.innerHTML=`<span><strong>${account.type==='cash'?'💶':'🏦'} ${escapeHtml(account.name)}</strong><small>${pctAccount.toFixed(0)}% de tu dinero</small></span><span><strong>${centsToEUR(balance)}</strong><b>›</b></span>`;
       btn.addEventListener('click',()=>openAccountDetail(account.id));
       list.appendChild(btn);
     }
@@ -995,6 +1001,7 @@ function initR5WealthPage() {
   });
 }
 window.addEventListener('DOMContentLoaded', initR5WealthPage);
+initShortcutToken();
 
 function openAccountDetail(accountId) {
   const account = state.accounts.find(a => a.id === accountId);
@@ -1002,8 +1009,10 @@ function openAccountDetail(accountId) {
   const balance = calculateAccountBalance(account);
   const cutoff = account.initialBalanceDate || '';
   let income=0, expense=0, transfers=0, adjustments=0;
+  const today = todayISO();
   const related = state.txs.filter(tx => {
     if (!tx.date || (cutoff && tx.date <= cutoff)) return false;
+    if (tx.date > today) return false; // cuotas futuras: aún no afectan al saldo
     if (tx.type === 'transfer') return tx.fromAccountId === account.id || tx.toAccountId === account.id;
     return tx.accountId === account.id;
   }).sort((a,b) => (b.date || '').localeCompare(a.date || ''));
@@ -1017,9 +1026,9 @@ function openAccountDetail(accountId) {
   const recent = related.slice(0,8).map(tx => {
     let label = tx.merchant || tx.note || (tx.type==='transfer' ? 'Transferencia' : tx.type==='adjustment' ? 'Ajuste de saldo' : tx.type==='income' ? 'Ingreso' : 'Gasto');
     let sign = tx.type==='income' ? '+' : tx.type==='expense' ? '-' : tx.type==='adjustment' ? ((Number(tx.amountCents)||0)>=0 ? '+' : '') : (tx.toAccountId===account.id ? '+' : '-');
-    return `<div class="account-detail-tx"><span><strong>${label}</strong><small>${tx.date || ''}</small></span><strong>${sign}${centsToEUR(Number(tx.amountCents)||0)}</strong></div>`;
+    return `<div class="account-detail-tx"><span><strong>${escapeHtml(label)}</strong><small>${escapeHtml(tx.date || '')}</small></span><strong>${sign}${centsToEUR(Number(tx.amountCents)||0)}</strong></div>`;
   }).join('') || '<p class="sub">Sin movimientos posteriores al saldo inicial.</p>';
-  el.accountDetailContent.innerHTML = `<div class="account-detail-hero"><span>${account.type==='cash'?'💶':'🏦'} ${account.name}</span><strong>${centsToEUR(balance)}</strong><small>Saldo actual</small></div><h4>Desde el inicio</h4><div class="account-detail-stats"><div><span>Ingresos</span><strong>${income === 0 ? centsToEUR(0) : `+${centsToEUR(income)}`}</strong></div><div><span>Gastos</span><strong>${expense === 0 ? centsToEUR(0) : `-${centsToEUR(expense)}`}</strong></div><div><span>Transferencias</span><strong>${transfers === 0 ? centsToEUR(0) : `${transfers > 0 ? '+' : ''}${centsToEUR(transfers)}`}</strong></div><div><span>Ajustes</span><strong>${adjustments === 0 ? centsToEUR(0) : `${adjustments > 0 ? '+' : ''}${centsToEUR(adjustments)}`}</strong></div></div><button type="button" class="account-adjust-btn" id="btnAdjustAccountBalance"><span class="account-adjust-icon" aria-hidden="true">⚖</span><span>Ajustar saldo</span></button><h4>Movimientos recientes</h4>${recent}`;
+  el.accountDetailContent.innerHTML = `<div class="account-detail-hero"><span>${account.type==='cash'?'💶':'🏦'} ${escapeHtml(account.name)}</span><strong>${centsToEUR(balance)}</strong><small>Saldo actual</small></div><h4>Desde el inicio</h4><div class="account-detail-stats"><div><span>Ingresos</span><strong>${income === 0 ? centsToEUR(0) : `+${centsToEUR(income)}`}</strong></div><div><span>Gastos</span><strong>${expense === 0 ? centsToEUR(0) : `-${centsToEUR(expense)}`}</strong></div><div><span>Transferencias</span><strong>${transfers === 0 ? centsToEUR(0) : `${transfers > 0 ? '+' : ''}${centsToEUR(transfers)}`}</strong></div><div><span>Ajustes</span><strong>${adjustments === 0 ? centsToEUR(0) : `${adjustments > 0 ? '+' : ''}${centsToEUR(adjustments)}`}</strong></div></div><button type="button" class="account-adjust-btn" id="btnAdjustAccountBalance"><span class="account-adjust-icon" aria-hidden="true">⚖</span><span>Ajustar saldo</span></button><h4>Movimientos recientes</h4>${recent}`;
   el.dlgAccountDetail.showModal();
   document.getElementById('btnAdjustAccountBalance')?.addEventListener('click', () => openBalanceAdjustmentDialog(account.id));
 }
@@ -1080,7 +1089,7 @@ function renderAccountsBalanceDialog() {
 
     card.innerHTML = `
       <div class="account-balance-head">
-        <div><strong>${icon} ${account.name}</strong><span>Saldo actual calculado</span></div>
+        <div><strong>${icon} ${escapeHtml(account.name)}</strong><span>Saldo actual calculado</span></div>
         <strong class="account-current">${centsToEUR(current)}</strong>
       </div>
       <label class="field">
@@ -1197,6 +1206,7 @@ function resetFormForNew() {
   el.radioExpense.checked = false;
   if (el.radioTransfer) el.radioTransfer.checked = false;
 
+  el.dlgTx.dataset.seriesInstance = '';
   initCategoryOptions('income');
   renderTransferAccountOptions();
   updateTransactionFormMode();
@@ -1207,6 +1217,7 @@ function resetFormForNew() {
 
   el.dlgTitle.textContent = 'Nuevo movimiento';
   el.dlgTx.dataset.editingId = '';
+  el.dlgTx.dataset.seriesInstance = '';
   el.dlgTx.dataset.source = 'manual';
 
   if (el.btnDeleteTx) {
@@ -1222,7 +1233,7 @@ function setDefaultRecurringEndIfNeeded() {
   const baseDateStr = el.inputDate.value;
 
   // Solo si es mensual, no hay fecha fin puesta y tenemos fecha base
-  if (freq !== 'monthly' || currentEnd || !baseDateStr) return;
+  if (!freq || currentEnd || !baseDateStr) return;
 
   const baseDate = new Date(baseDateStr + 'T00:00:00');
   if (Number.isNaN(baseDate.getTime())) return;
@@ -1241,6 +1252,8 @@ function setDefaultRecurringEndIfNeeded() {
 
 function openEditDialog(tx) {
   el.form.reset();
+  // Las cuotas generadas de una serie no tienen su propia repetición
+  el.dlgTx.dataset.seriesInstance = (tx.seriesId && tx.seriesId !== tx.id) ? '1' : '';
   el.radioIncome.checked = tx.type === 'income';
   el.radioExpense.checked = tx.type === 'expense';
   if (el.radioTransfer) el.radioTransfer.checked = tx.type === 'transfer';
@@ -1332,8 +1345,13 @@ el.btnConfirmDelete?.addEventListener('click', async () => {
     return;
   }
 
+  const tx = state.txs.find(t => t.id === id);
+  const withFuture = isPartOfSeries(tx)
+    ? confirm('Este movimiento se repite. ¿Borrar también las cuotas posteriores?\n\nAceptar: este y los siguientes\nCancelar: solo este')
+    : false;
+
   try {
-    await deleteTransaction(id);
+    await deleteTransaction(id, { withFuture });
   } catch (e) {
     console.error(e);
     alert('Error eliminando: ' + (e?.message || e));
@@ -1357,6 +1375,10 @@ el.form?.addEventListener('submit', async (e) => {
     alert('Fecha requerida');
     return;
   }
+  if (raw.recurringFreq && raw.recurringEndsOn && raw.recurringEndsOn < raw.date) {
+    alert('La fecha "Hasta" de la repetición no puede ser anterior a la fecha del movimiento.');
+    return;
+  }
 
   const type = raw.type === 'transfer' ? 'transfer' : (raw.type === 'income' ? 'income' : 'expense');
 
@@ -1364,8 +1386,8 @@ el.form?.addEventListener('submit', async (e) => {
   let recurringFreq = type === 'transfer' ? '' : (raw.recurringFreq || '');
   let recurringEndsOn = type === 'transfer' ? '' : (raw.recurringEndsOn || '').trim();
 
-  // Si es mensual y no han indicado fecha fin, poner por defecto 1 año después
-  if (recurringFreq === 'monthly' && !recurringEndsOn) {
+  // Si se repite y no han indicado fecha fin, poner por defecto 1 año después
+  if (recurringFreq && !recurringEndsOn) {
     const baseDate = new Date(raw.date + 'T00:00:00');
     if (!Number.isNaN(baseDate.getTime())) {
       const nextYear = new Date(baseDate);
@@ -1415,6 +1437,29 @@ el.form?.addEventListener('submit', async (e) => {
     return;
   }
 
+  // Si se edita un movimiento de una serie recurrente, preguntar si los
+  // cambios se aplican también a las cuotas futuras.
+  let applyToFuture = false;
+  const editingTx = editingId ? state.txs.find(t => t.id === editingId) : null;
+  if (editingTx && isPartOfSeries(editingTx)) {
+    const fieldsChanged =
+      editingTx.type !== payload.type ||
+      editingTx.amountCents !== payload.amountCents ||
+      (editingTx.categoryId ?? null) !== (payload.category ?? null) ||
+      (editingTx.merchant || '') !== payload.merchant ||
+      (payload.accountId !== null && (editingTx.accountId ?? null) !== payload.accountId) ||
+      (editingTx.paymentCard || '') !== payload.paymentCard ||
+      (editingTx.note || '') !== payload.note;
+    const recurrenceChanged =
+      (editingTx.recurring?.freq || '') !== (payload.recurringFreq || '') ||
+      (editingTx.recurring?.endsOn || '') !== (payload.recurringEndsOn || '') ||
+      (!!editingTx.recurring && editingTx.date !== payload.date);
+    // Si cambia la repetición, las cuotas futuras se regeneran con los datos nuevos
+    if (fieldsChanged && !recurrenceChanged) {
+      applyToFuture = confirm('Este movimiento se repite. ¿Aplicar también los cambios a las cuotas posteriores?\n\nAceptar: este y los siguientes\nCancelar: solo este');
+    }
+  }
+
   // 1️⃣ Cerrar el diálogo ANTES de empezar el guardado
   el.dlgTx.close();
 
@@ -1422,7 +1467,10 @@ el.form?.addEventListener('submit', async (e) => {
   showSplash();
 
   try {
-    await saveTransaction(payload, editingId);
+    const result = await saveTransaction(payload, editingId, { applyToFuture });
+    if (result?.truncatedAt) {
+      alert(`La repetición se ha generado hasta el ${result.truncatedAt} (límite máximo). Podrás ampliarla más adelante editando el movimiento original.`);
+    }
   } catch (e2) {
     console.error(e2);
     alert('Error al guardar: ' + (e2?.message || e2));
@@ -1531,7 +1579,7 @@ function renderStatsCategories() {
   legend.innerHTML = entries.length ? entries.map(([id,cents]) => {
     const cat = CATEGORY_BY_ID[id] || {name:'Otros gastos',emoji:'•'};
     const pct = total ? (cents/total*100).toFixed(1) : '0.0';
-    return `<div class="stats-legend-row"><span>${cat.emoji} ${cat.name}</span><strong>${centsToEUR(cents)} <small>${pct}%</small></strong></div>`;
+    return `<div class="stats-legend-row"><span>${escapeHtml(cat.emoji)} ${escapeHtml(cat.name)}</span><strong>${centsToEUR(cents)} <small>${pct}%</small></strong></div>`;
   }).join('') : '<div class="stats-empty">No hay gastos este mes.</div>';
   if (state.statsCategoryChart) state.statsCategoryChart.destroy();
   if (!entries.length) { state.statsCategoryChart = null; return; }
@@ -1572,7 +1620,7 @@ function renderStatsAccounts() {
   const rows = state.accounts.map(account => ({account,cents:totals.get(account.id)||0})).sort((a,b)=>b.cents-a.cents);
   root.innerHTML = rows.length ? rows.map(({account,cents}) => {
     const pct = total ? cents/total*100 : 0;
-    return `<div class="stats-account-row"><div class="stats-account-row__top"><span>${account.type === 'cash' ? '💶' : '🏦'} ${account.name}</span><strong>${centsToEUR(cents)} <small>${pct.toFixed(1)}%</small></strong></div><div class="stats-account-bar"><span style="width:${Math.min(100,pct)}%"></span></div></div>`;
+    return `<div class="stats-account-row"><div class="stats-account-row__top"><span>${account.type === 'cash' ? '💶' : '🏦'} ${escapeHtml(account.name)}</span><strong>${centsToEUR(cents)} <small>${pct.toFixed(1)}%</small></strong></div><div class="stats-account-bar"><span style="width:${Math.min(100,pct)}%"></span></div></div>`;
   }).join('') : '<div class="stats-empty">No hay cuentas.</div>';
 }
 
@@ -1696,6 +1744,7 @@ function openShortcutExpenseDialog(expense) {
 
   el.dlgTitle.textContent = 'Revisar gasto';
   el.dlgTx.dataset.editingId = '';
+  el.dlgTx.dataset.seriesInstance = '';
   el.dlgTx.dataset.source = 'apple_pay';
 
   if (el.btnDeleteTx) {

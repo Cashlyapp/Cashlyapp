@@ -90,6 +90,10 @@
       <span class="toolbar-menu__icon">🏦</span>
       <span>Gestionar cuentas</span>
     </button>
+<button type="button" id="btnShortcut" class="toolbar-menu__item">
+      <span class="toolbar-menu__icon">📲</span>
+      <span>Atajos de iPhone</span>
+    </button>
 
     <hr />
 
@@ -360,6 +364,25 @@
     <div id="accountsBalanceList"></div>
     <menu>
       <button type="button" id="btnCloseAccounts">Cerrar</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="dlgShortcut" class="sheet">
+  <form method="dialog">
+    <h3>Atajos de iPhone</h3>
+    <p class="sub">Para que los atajos de Apple Pay y Siri guarden los movimientos en <strong>tu</strong> cuenta, cada usuario necesita su propio token. Pégalo en el atajo como cabecera <code>x-cashly-token</code>.</p>
+    <p id="shortcutStatus" class="sub"></p>
+    <div id="shortcutTokenBox" class="field" hidden>
+      <span>Tu token</span>
+      <input type="text" id="shortcutToken" readonly autocomplete="off" spellcheck="false">
+      <button type="button" id="btnCopyShortcutToken">Copiar</button>
+    </div>
+    <menu>
+      <button type="button" id="btnRevokeShortcutToken" class="danger" hidden>Desactivar</button>
+      <span class="menu-spacer"></span>
+      <button type="button" id="btnCloseShortcut">Cerrar</button>
+      <button type="button" id="btnGenerateShortcutToken" class="primary">Generar token</button>
     </menu>
   </form>
 </dialog>

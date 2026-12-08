@@ -1071,6 +1071,49 @@ async function parseVoiceText(text) {
   };
 }
 
+/**
+ * Compara dos cadenas en tiempo constante.
+ * @param {string} a
+ * @param {string} b
+ * @return {boolean}
+ */
+function safeEqual(a, b) {
+  const bufA = Buffer.from(String(a || ""));
+  const bufB = Buffer.from(String(b || ""));
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Resuelve a qué usuario pertenece el token de un atajo.
+ * - Token personal (generado en la app): se busca su hash en
+ *   shortcutTokens/{sha256(token)} → uid.
+ * - Token antiguo compartido (CASHLY_SHORTCUT_SECRET): se mantiene por
+ *   compatibilidad y apunta a CASHLY_USER_UID.
+ * @param {object} req
+ * @return {Promise<string|null>} uid o null si el token no es válido
+ */
+async function resolveUserIdFromRequest(req) {
+  const supplied = normalizeText(
+      req.headers["x-cashly-token"] ||
+      (req.body && req.body.secret),
+  );
+  if (!supplied) return null;
+
+  if (safeEqual(supplied, shortcutSecret.value())) {
+    return normalizeText(cashlyUserUid.value()) || null;
+  }
+
+  const tokenHash = crypto
+      .createHash("sha256")
+      .update(supplied)
+      .digest("hex");
+  const snap = await db.collection("shortcutTokens").doc(tokenHash).get();
+  if (!snap.exists) return null;
+  const uid = normalizeText((snap.data() || {}).uid);
+  return uid || null;
+}
+
 exports.addTransaction = onRequest(
     {
       secrets: [shortcutSecret, cashlyUserUid],
@@ -1085,12 +1128,9 @@ exports.addTransaction = onRequest(
           });
         }
 
-        const suppliedSecret =
-            req.headers["x-cashly-token"] ||
-            (req.body && req.body.secret);
+        const userId = await resolveUserIdFromRequest(req);
 
-        if (!suppliedSecret ||
-            suppliedSecret !== shortcutSecret.value()) {
+        if (!userId) {
           return res.status(401).json({
             ok: false,
             error: "unauthorized",
@@ -1099,7 +1139,6 @@ exports.addTransaction = onRequest(
 
         const body = req.body || {};
 
-        const userId = normalizeText(cashlyUserUid.value());
         const merchant = normalizeText(body.merchant);
         const paymentCard = normalizeText(body.paymentCard);
         const accountId =
@@ -1204,7 +1243,7 @@ exports.addTransaction = onRequest(
 exports.parseVoiceTransaction = onRequest(
     {
       region: "europe-west1",
-      secrets: [shortcutSecret],
+      secrets: [shortcutSecret, cashlyUserUid],
     },
     async (req, res) => {
       try {
@@ -1215,14 +1254,9 @@ exports.parseVoiceTransaction = onRequest(
           });
         }
 
-        const suppliedSecret =
-      req.headers["x-cashly-token"] ||
-      (req.body && req.body.secret);
+        const userId = await resolveUserIdFromRequest(req);
 
-        if (
-          !suppliedSecret ||
-      suppliedSecret !== shortcutSecret.value()
-        ) {
+        if (!userId) {
           return res.status(401).json({
             ok: false,
             error: "unauthorized",
@@ -1269,14 +1303,9 @@ exports.addVoiceTransaction = onRequest(
           });
         }
 
-        const suppliedSecret =
-          req.headers["x-cashly-token"] ||
-          (req.body && req.body.secret);
+        const userId = await resolveUserIdFromRequest(req);
 
-        if (
-          !suppliedSecret ||
-          suppliedSecret !== shortcutSecret.value()
-        ) {
+        if (!userId) {
           return res.status(401).json({
             ok: false,
             error: "unauthorized",
@@ -1294,9 +1323,6 @@ exports.addVoiceTransaction = onRequest(
               parsedTransaction,
           );
         }
-
-        const userId =
-          normalizeText(cashlyUserUid.value());
 
         if (!userId) {
           return res.status(400).json({
