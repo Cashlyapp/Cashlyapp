@@ -1107,3 +1107,18 @@ main{
 }
 .toast--leaving { opacity: 0; transform: translateY(6px); transition: opacity .2s, transform .2s; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* =============================
+   Móvil: sin zoom accidental
+   ============================= */
+/* Evita el zoom con doble toque (se mantiene el zoom con dos dedos) */
+html, body {
+  touch-action: manipulation;
+}
+
+/* iOS amplía la pantalla al enfocar campos con letra < 16px */
+@media (pointer: coarse) {
+  input, select, textarea {
+    font-size: 16px !important;
+  }
+}
